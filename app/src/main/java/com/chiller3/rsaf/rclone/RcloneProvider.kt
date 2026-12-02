@@ -363,7 +363,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
                 flags = flags or DocumentsContract.Document.FLAG_SUPPORTS_THUMBNAIL
             }
 
-            row.add(DocumentsContract.Document.COLUMN_DOCUMENT_ID, entry.doc)
+            row.add(DocumentsContract.Document.COLUMN_DOCUMENT_ID, RemoteDocuments.toPublic(entry.doc))
             row.add(DocumentsContract.Document.COLUMN_MIME_TYPE, mimeType)
             row.add(DocumentsContract.Document.COLUMN_DISPLAY_NAME, entry.name)
             row.add(DocumentsContract.Document.COLUMN_FLAGS, flags)
@@ -454,7 +454,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         ImagePrefetch.invalidate(parentDocumentId)
 
         val uri = DocumentsContract.buildChildDocumentsUri(
-            BuildConfig.DOCUMENTS_AUTHORITY, parentDocumentId)
+            BuildConfig.DOCUMENTS_AUTHORITY, RemoteDocuments.toPublic(parentDocumentId))
         context!!.contentResolver.notifyChange(uri, null)
     }
 
@@ -492,6 +492,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         Rcbridge.rbInit()
         Rcbridge.rbSetAndroidAccountTokens(AndroidDriveTokens(context))
         RcloneConfig.init(context)
+        RemoteDocuments.init(context)
         PerformanceController.init(context)
         updateRcloneVerbosity()
 
@@ -627,7 +628,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
                     add(DocumentsContract.Root.COLUMN_ICON, R.mipmap.ic_launcher)
                     add(DocumentsContract.Root.COLUMN_TITLE, remote)
                     add(DocumentsContract.Root.COLUMN_FLAGS, flags)
-                    add(DocumentsContract.Root.COLUMN_DOCUMENT_ID, "$remote:")
+                    add(DocumentsContract.Root.COLUMN_DOCUMENT_ID, RemoteDocuments.toPublic("$remote:"))
 
                     usage?.total?.let {
                         debugLog("Remote reports total space: $remote: $it")
@@ -643,10 +644,11 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
     }
 
     override fun queryChildDocuments(
-        parentDocumentId: String,
+        publicParentDocumentId: String,
         projection: Array<String>?,
         sortOrder: String?,
     ): Cursor = withParcelableException {
+        val parentDocumentId = RemoteDocuments.toNative(publicParentDocumentId)
         debugLog("queryChildDocuments($parentDocumentId, ${projection.contentToString()}, $sortOrder)")
         val (remote, config) = remoteConfigForDocument(parentDocumentId)
         enforceNotBlocked(remote, config)
@@ -671,15 +673,16 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             else ImagePrefetch.invalidate(parentDocumentId)
 
             val uri = DocumentsContract.buildChildDocumentsUri(
-                BuildConfig.DOCUMENTS_AUTHORITY, parentDocumentId)
+                BuildConfig.DOCUMENTS_AUTHORITY, publicParentDocumentId)
             setNotificationUri(context!!.contentResolver, uri)
         }
     }
 
     override fun queryDocument(
-        documentId: String,
+        publicDocumentId: String,
         projection: Array<String>?,
     ): Cursor = withParcelableException {
+        val documentId = RemoteDocuments.toNative(publicDocumentId)
         debugLog("queryDocument($documentId, ${projection.contentToString()})")
         val (remote, config) = remoteConfigForDocument(documentId)
         enforceNotBlocked(remote, config)
@@ -699,9 +702,11 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
      * This does not perform I/O. The result is computed from the document IDs only.
      */
     override fun isChildDocument(
-        parentDocumentId: String,
-        documentId: String,
+        publicParentDocumentId: String,
+        publicDocumentId: String,
     ): Boolean = withParcelableException(false) {
+        val parentDocumentId = RemoteDocuments.toNative(publicParentDocumentId)
+        val documentId = RemoteDocuments.toNative(publicDocumentId)
         debugLog("isChildDocument($parentDocumentId, $documentId)")
         val configs = RcloneRpc.remoteConfigs
         for (id in arrayOf(parentDocumentId, documentId)) {
@@ -725,9 +730,11 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
     }
 
     override fun findDocumentPath(
-        parentDocumentId: String?,
-        childDocumentId: String,
+        publicParentDocumentId: String?,
+        publicChildDocumentId: String,
     ): DocumentsContract.Path = withParcelableException {
+        val parentDocumentId = publicParentDocumentId?.let(RemoteDocuments::toNative)
+        val childDocumentId = RemoteDocuments.toNative(publicChildDocumentId)
         debugLog("findDocumentPath($parentDocumentId, $childDocumentId)")
         val configs = RcloneRpc.remoteConfigs
         for (id in arrayOf(parentDocumentId, childDocumentId)) {
@@ -761,7 +768,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
                 null
             },
             // The path should include the parent document ID.
-            childComponentIds.subList(parentComponentIds.size - 1, childComponentIds.size),
+            childComponentIds.subList(parentComponentIds.size - 1, childComponentIds.size).map(RemoteDocuments::toPublic),
         )
     }
 
@@ -772,10 +779,11 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
      * does not support random writes, the file may be buffered to disk before being uploaded.
      */
     override fun openDocument(
-        documentId: String,
+        publicDocumentId: String,
         mode: String,
         signal: CancellationSignal?,
     ): ParcelFileDescriptor = withParcelableException {
+        val documentId = RemoteDocuments.toNative(publicDocumentId)
         debugLog("openDocument($documentId, $mode, $signal)")
         val (remote, config) = remoteConfigForDocument(documentId)
         enforceNotBlocked(remote, config)
@@ -805,9 +813,15 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             fcntlMode = fcntlMode or OsConstants.O_APPEND
         }
 
+        // Android can ask for the size while registering the proxy. Do all remote I/O
+        // outside that callback and keep destructive open flags away from a rejected proxy.
         val error = RbError()
-        val handle = Rcbridge.rbDocOpen(documentId, fcntlMode.toLong(), FILE_PERMS.toLong(), error)
-            ?: throw error.toException("rbDocOpen")
+        val initialSize = if (pfdModeHasFlags(ParcelFileDescriptor.MODE_TRUNCATE)) 0L else {
+            val entry = Rcbridge.rbDocStat(documentId, error)
+            if (entry != null) entry.size
+            else if (error.code.toInt() == OsConstants.ENOENT && pfdModeHasFlags(ParcelFileDescriptor.MODE_CREATE)) 0L
+            else throw error.toException("rbDocStat")
+        }
 
         // We spawn a new thread for every opened file to handle I/O. When opening a file with
         // StorageManager.openProxyFileDescriptor(), which calls IVold.openAppFuseFile(), a
@@ -822,16 +836,15 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         val ioHandler = Handler(ioThread.looper)
 
         val storageManager = context!!.getSystemService(StorageManager::class.java)
-        val proxyFd = ProxyFd(ioThread, documentId, handle, isWrite)
+        val proxyFd = ProxyFd(ioThread, documentId, initialSize, isWrite)
 
         try {
-            return storageManager.openProxyFileDescriptor(pfdMode, proxyFd, ioHandler)
+            return registerProxyBeforeOpen(
+                { storageManager.openProxyFileDescriptor(pfdMode, proxyFd, ioHandler) },
+                { proxyFd.open(fcntlMode) },
+            )
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to open proxy file descriptor", e)
-            // openProxyFileDescriptor can throw an exception without invoking onRelease
-            handle.close(null)
-            ioThread.quit()
-            proxyFd.markUnused()
+            ioThread.quitSafely()
             throw e
         }
     }
@@ -843,10 +856,11 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
      * supported, but the process fails, the client will see an empty file.
      */
     override fun openDocumentThumbnail(
-        documentId: String,
+        publicDocumentId: String,
         sizeHint: Point,
         signal: CancellationSignal?,
     ): AssetFileDescriptor? = withParcelableException {
+        val documentId = RemoteDocuments.toNative(publicDocumentId)
         debugLog("openDocumentThumbnail($documentId, $sizeHint, $signal)")
         val (remote, config) = remoteConfigForDocument(documentId)
         enforceNotBlocked(remote, config)
@@ -857,7 +871,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         }
 
         val projection = arrayOf(DocumentsContract.Document.COLUMN_MIME_TYPE)
-        val mimeType = queryDocument(documentId, projection).use { cursor ->
+        val mimeType = queryDocument(publicDocumentId, projection).use { cursor ->
             if (!cursor.moveToFirst()) {
                 // Should never happen.
                 return null
@@ -872,7 +886,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             return null
         }
 
-        val mediaInput = openDocument(documentId, "r", signal)
+        val mediaInput = openDocument(publicDocumentId, "r", signal)
 
         try {
             val pipe = ParcelFileDescriptor.createReliablePipe()
@@ -903,10 +917,11 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
      * sufficient to find a unique target
      */
     override fun createDocument(
-        parentDocumentId: String,
+        publicParentDocumentId: String,
         mimeType: String,
         displayName: String,
     ): String = withParcelableException {
+        val parentDocumentId = RemoteDocuments.toNative(publicParentDocumentId)
         debugLog("createDocument($parentDocumentId, $mimeType, $displayName)")
         val (remote, config) = remoteConfigForDocument(parentDocumentId)
         enforceNotBlocked(remote, config)
@@ -947,7 +962,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             }
         }.also {
             notifyChildrenChanged(parentDocumentId)
-        }
+        }.let(RemoteDocuments::toPublic)
     }
 
     /**
@@ -963,9 +978,10 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
      * sufficient to find a unique target
      */
     override fun renameDocument(
-        documentId: String,
+        publicDocumentId: String,
         displayName: String,
     ): String = withParcelableException {
+        val documentId = RemoteDocuments.toNative(publicDocumentId)
         debugLog("renameDocument($documentId, $displayName)")
         val (remote, config) = remoteConfigForDocument(documentId)
         enforceNotBlocked(remote, config)
@@ -984,7 +1000,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         }.also {
             notifyChildrenChanged(parent)
             // DocumentsProvider calls revokeDocumentPermission() already.
-        }
+        }.let(RemoteDocuments::toPublic)
     }
 
     /**
@@ -992,7 +1008,8 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
      *
      * This does not fail if the document has already been deleted.
      */
-    override fun deleteDocument(documentId: String) = withParcelableException {
+    override fun deleteDocument(publicDocumentId: String) = withParcelableException {
+        val documentId = RemoteDocuments.toNative(publicDocumentId)
         debugLog("deleteDocument($documentId)")
         val (remote, config) = remoteConfigForDocument(documentId)
         enforceNotBlocked(remote, config)
@@ -1010,9 +1027,11 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
     }
 
     override fun removeDocument(
-        documentId: String,
-        parentDocumentId: String,
+        publicDocumentId: String,
+        publicParentDocumentId: String,
     ) = withParcelableException {
+        val documentId = RemoteDocuments.toNative(publicDocumentId)
+        val parentDocumentId = RemoteDocuments.toNative(publicParentDocumentId)
         debugLog("removeDocument($documentId, $parentDocumentId)")
         val configs = RcloneRpc.remoteConfigs
         for (id in arrayOf(documentId, parentDocumentId)) {
@@ -1020,12 +1039,12 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             enforceNotBlocked(remote, config)
         }
 
-        if (!isChildDocument(parentDocumentId, documentId)) {
+        if (!isChildDocument(publicParentDocumentId, publicDocumentId)) {
             throw IllegalArgumentException("$documentId is not a child of $parentDocumentId")
         }
 
-        deleteDocument(documentId)
-        revokeDocumentPermission(documentId)
+        deleteDocument(publicDocumentId)
+        revokeDocumentPermission(publicDocumentId)
     }
 
     /**
@@ -1076,9 +1095,11 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
     }
 
     override fun copyDocument(
-        sourceDocumentId: String,
-        targetParentDocumentId: String,
+        publicSourceDocumentId: String,
+        publicTargetParentDocumentId: String,
     ): String = withParcelableException {
+        val sourceDocumentId = RemoteDocuments.toNative(publicSourceDocumentId)
+        val targetParentDocumentId = RemoteDocuments.toNative(publicTargetParentDocumentId)
         debugLog("copyDocument($sourceDocumentId, $targetParentDocumentId)")
         val configs = RcloneRpc.remoteConfigs
         for (id in arrayOf(sourceDocumentId, targetParentDocumentId)) {
@@ -1088,14 +1109,17 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
 
         waitUntilUploadsDone(sourceDocumentId)
 
-        return copyOrMove(sourceDocumentId, targetParentDocumentId, true)
+        return RemoteDocuments.toPublic(copyOrMove(sourceDocumentId, targetParentDocumentId, true))
     }
 
     override fun moveDocument(
-        sourceDocumentId: String,
-        sourceParentDocumentId: String,
-        targetParentDocumentId: String,
+        publicSourceDocumentId: String,
+        publicSourceParentDocumentId: String,
+        publicTargetParentDocumentId: String,
     ): String = withParcelableException {
+        val sourceDocumentId = RemoteDocuments.toNative(publicSourceDocumentId)
+        val sourceParentDocumentId = RemoteDocuments.toNative(publicSourceParentDocumentId)
+        val targetParentDocumentId = RemoteDocuments.toNative(publicTargetParentDocumentId)
         debugLog("moveDocument($sourceDocumentId, $sourceParentDocumentId, $targetParentDocumentId)")
         val configs = RcloneRpc.remoteConfigs
         for (id in arrayOf(sourceDocumentId, sourceParentDocumentId, targetParentDocumentId)) {
@@ -1106,27 +1130,35 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         waitUntilUploadsDone(sourceDocumentId)
 
         return copyOrMove(sourceDocumentId, targetParentDocumentId, false).also {
-            revokeDocumentPermission(sourceDocumentId)
-        }
+            revokeDocumentPermission(publicSourceDocumentId)
+        }.let(RemoteDocuments::toPublic)
     }
 
     private inner class ProxyFd(
         private val ioThread: HandlerThread,
         private val documentId: String,
-        private val handle: RbFile,
+        private val initialSize: Long,
         private val isWrite: Boolean,
     ) : ProxyFileDescriptorCallback() {
         private val callerUid = android.os.Binder.getCallingUid()
         private var observedRead = false
+        @Volatile private var opened: RbFile? = null
+        private var released = false
+        private val handle: RbFile get() = opened ?: throw ErrnoException("proxy", OsConstants.EBADF)
 
-        init {
+        @Synchronized fun open(flags: Int) {
+            if (released) throw ErrnoException("proxy", OsConstants.EBADF)
+            val error = RbError()
+            opened = Rcbridge.rbDocOpen(documentId, flags.toLong(), FILE_PERMS.toLong(), error)
+                ?: throw error.toException("rbDocOpen")
             markUsed()
-            if (isWrite) UploadRecoveryJob.enqueue(context!!)
-
             val context = context!!
-
-            if (Permissions.isInhibitingBatteryOpt(context)) {
-                KeepAliveService.start(context, +1, 0)
+            try {
+                if (isWrite) UploadRecoveryJob.enqueue(context)
+                if (Permissions.isInhibitingBatteryOpt(context)) KeepAliveService.start(context, +1, 0)
+            } catch (e: RuntimeException) {
+                // Scheduling can be refused after the native open has already succeeded.
+                Log.w(TAG, "Background transfer scheduling is unavailable", e)
             }
         }
 
@@ -1138,7 +1170,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             debugLog("onGetSize()")
 
             val error = RbError()
-            val size = handle.getSize(error)
+            val size = opened?.getSize(error) ?: return initialSize
             if (size < 0) {
                 throw error.toException("RbFile.getSize")
             }
@@ -1188,7 +1220,13 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             }
         }
 
-        override fun onRelease() {
+        @Synchronized override fun onRelease() {
+            if (released) return
+            released = true
+            if (opened == null) {
+                ioThread.quitSafely()
+                return
+            }
             debugLog("onRelease()")
 
             // Do not block this FUSE operation. StorageManagerService.AppFuseMountScope.close() has
@@ -1269,7 +1307,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             }
         }
 
-        fun markUnused() {
+        private fun markUnused() {
             if (isWrite) {
                 synchronized(inUseTracker) {
                     debugLog("markUnused()")

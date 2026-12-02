@@ -17,6 +17,7 @@ import com.chiller3.rsaf.binding.rcbridge.Rcbridge
 import com.chiller3.rsaf.rclone.PerformanceController
 import com.chiller3.rsaf.rclone.RcloneProvider
 import com.chiller3.rsaf.rclone.RcloneRpc
+import com.chiller3.rsaf.rclone.registerProxyBeforeOpen
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -125,22 +126,76 @@ class RcloneProviderTest {
         remote = "testing." + RandomUtils.generatePassword(16, RandomUtils.ASCII_ALPHANUMERIC)
         rootDir = File(appContext.cacheDir, remote)
         rootDir.mkdirs()
-        rootDoc = "$remote:"
+        configureAlias(remote, rootDir.absolutePath)
+        rootDoc = listedRootId(remote)
         rootDocUri = docUriFromRoot()
+    }
 
-        val iq = RcloneRpc.InteractiveConfiguration(remote)
+    private fun configureAlias(name: String, target: String) {
+        val iq = RcloneRpc.InteractiveConfiguration(name)
         while (true) {
             val (_, option) = iq.question ?: break
 
             when (option.name) {
                 "type" -> iq.submit("alias")
-                "remote" -> iq.submit(rootDir.toString())
+                "remote" -> iq.submit(target)
                 "config_fs_advanced" -> iq.submit("false")
                 else -> throw IllegalStateException("Unexpected question: ${option.name}")
             }
         }
 
-        assert(RcloneRpc.remoteNames.contains(remote))
+        assertTrue(name in RcloneRpc.remoteNames)
+    }
+
+    private fun listedRootId(name: String): String {
+        val roots = DocumentsContract.buildRootsUri(BuildConfig.DOCUMENTS_AUTHORITY)
+        val columns = arrayOf(DocumentsContract.Root.COLUMN_ROOT_ID, DocumentsContract.Root.COLUMN_DOCUMENT_ID)
+        appContext.contentResolver.query(roots, columns, null, null, null)!!.use { cursor ->
+            for (row in cursor.asSequence()) {
+                if (row.getString(0) == name) return row.getString(1)
+            }
+        }
+        throw IllegalStateException("Missing test root")
+    }
+
+    @Test
+    fun changedDestinationRetiresTheOldViewAndDependentGrants() {
+        val next = File(appContext.cacheDir, "$remote-replacement").apply { mkdirs() }
+        val wrapper = "$remote-wrapper"
+        try {
+            File(rootDir, "marker").writeText("old")
+            File(next, "marker").writeText("new")
+            configureAlias(wrapper, "$remote:")
+            val oldWrapper = listedRootId(wrapper)
+            val resolver = appContext.contentResolver
+            val previous = docUriFromRoot("marker")
+            assertEquals("old", resolver.openInputStream(previous)!!.bufferedReader().use { it.readText() })
+            // onRelease is asynchronous even on read-only proxy descriptors.
+            retryTimeout(10_000) { PerformanceController.ifConfigurationIdle { Unit } }
+            configureAlias(remote, next.absolutePath)
+            val replacement = listedRootId(remote)
+            assertNotEquals(rootDoc, replacement)
+            assertNotEquals(oldWrapper, listedRootId(wrapper))
+            assertThrows(FileNotFoundException::class.java) { resolver.openFileDescriptor(previous, "r")?.close() }
+            assertThrows(FileNotFoundException::class.java) {
+                resolver.openFileDescriptor(docUri(oldWrapper + "marker"), "r")?.close()
+            }
+            val fresh = docUri(replacement + "marker")
+            assertEquals("new", resolver.openInputStream(fresh)!!.bufferedReader().use { it.readText() })
+            resolver.openOutputStream(docUri(replacement + "after"), "wt")!!.use { it.write(42) }
+            retryTimeout(10_000) { assertArrayEquals(byteArrayOf(42), File(next, "after").readBytes()) }
+            assertFalse(File(rootDir, "after").exists())
+        } finally {
+            if (wrapper in RcloneRpc.remoteNames) retryTimeout(10_000) { RcloneRpc.deleteRemote(wrapper) }
+            next.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun recreateRemoteNeverReusesItsPriorDocumentId() {
+        RcloneRpc.deleteRemote(remote)
+        configureAlias(remote, rootDir.absolutePath)
+        assertNotEquals(rootDoc, listedRootId(remote))
     }
 
     @After
@@ -584,6 +639,38 @@ class RcloneProviderTest {
     fun createDocumentStreaming() {
         withVfsCaching(false) {
             testCreateDocument()
+        }
+    }
+
+    @Test
+    fun rejectedProxyPreservesContentsAndDeliveredEmptySaveTruncates() {
+        val file = File(rootDir, "existing.txt").apply { writeText("previous version") }
+        assertThrows(IOException::class.java) {
+            registerProxyBeforeOpen<android.os.ParcelFileDescriptor>({ throw IOException("allocation failed") }) {
+                Rcbridge.rbDocOpen("$remote:${file.name}", OsConstants.O_WRONLY.toLong() or
+                        OsConstants.O_TRUNC.toLong(), 0, null)?.close(null)
+            }
+        }
+        assertEquals("previous version", file.readText())
+        appContext.contentResolver.openFileDescriptor(docUriFromRoot(file.name), "wt")!!.close()
+        retryTimeout(3000L) { assertEquals(0L, file.length()) }
+    }
+
+    @Test
+    fun twoReadersCanUseSiblingTreesOnOneRemote() {
+        val resolver = appContext.contentResolver
+        val readers = listOf("Ehviewer", "Mihon")
+        readers.forEach { assertTrue(File(rootDir, "Android_main/$it").mkdirs()) }
+        for (name in readers) {
+            val parent = File(rootDir, "Android_main/$name")
+            val tree = docFromRoot("Android_main", name)
+            val grant = docTreeUri(tree, tree)
+            val chapter = DocumentsContract.createDocument(resolver, grant, MIME_BINARY, "chapter.bin")!!
+            resolver.openOutputStream(chapter, "wt")!!.use { it.write(name.toByteArray()) }
+            retryTimeout(4000) { assertEquals(name, File(parent, "chapter.bin").readText()) }
+            assertEquals(name, resolver.openInputStream(chapter)!!.bufferedReader().use { it.readText() })
+            val other = readers.single { it != name }
+            assertFalse(DocumentsContract.isChildDocument(resolver, docUriFromRoot("Android_main", other), chapter))
         }
     }
 

@@ -13,6 +13,32 @@ permissions:
   contents: read
 
 jobs:
+  native:
+    name: Native storage and recovery tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.11'
+          cache-dependency-path: rcbridge/go.sum
+      - name: Prepare the pinned rclone source
+        run: go run ./tools/prepare-rclone.go "$PWD" "$(command -v go)"
+      - name: Test the complete Linux bridge and patched rclone packages
+        working-directory: rcbridge
+        env:
+          CGO_CFLAGS: -O2 -g -D_GNU_SOURCE
+        run: |
+          export XDG_CACHE_HOME="$RUNNER_TEMP/rsaf-cache" XDG_CONFIG_HOME="$RUNNER_TEMP/rsaf-config"
+          export RCLONE_CONFIG="$XDG_CONFIG_HOME/test-only.conf"
+          mkdir -p "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME"
+          go test -count=1 -timeout 10m -ldflags=-checklinkname=0 .
+          cd rclone-safety
+          go test -count=1 -timeout 10m ./vfs ./vfs/vfscache ./vfs/vfscache/writeback ./backend/drive
+
   android:
     runs-on: ubuntu-latest
     timeout-minutes: 150
@@ -44,12 +70,6 @@ jobs:
         run: |
           ./gradlew :app:assembleDebug :app:lintDebug :app:testDebugUnitTest
           ./gradlew -p benchmarks/client assembleDebug
-      - name: Run native storage and account transport checks
-        working-directory: rcbridge
-        run: |
-          go test androidtransport.go androidaccount_test.go
-          cd rclone-safety
-          go test -timeout 10m ./vfs/vfscache ./vfs/vfscache/writeback ./backend/drive
       - name: Enable emulator acceleration
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules

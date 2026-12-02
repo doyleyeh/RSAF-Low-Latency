@@ -115,11 +115,16 @@ object VfsCache {
 
     private fun recoverableRemotes() = JSONArray(Rcbridge.rbPerformanceRecoveryRemotes())
 
-    fun hasRecoverableRemotes(): Boolean = recoverableRemotes().length() != 0
+    fun hasRecoverableRemotes(): Boolean {
+        val entries = recoverableRemotes()
+        if (entries.length() == 0) return false
+        val configured = RcloneRpc.remoteNames
+        return (0 until entries.length()).any { entries.getString(it) in configured }
+    }
 
-    fun initDirtyRemotes() = PerformanceController.providerLock.read {
+    fun initDirtyRemotes(includeConflicts: Boolean = false) = PerformanceController.providerLock.read {
         if (PerformanceController.options.paused) return@read
-        val remotes = recoverableRemotes()
+        val remotes = if (includeConflicts) JSONArray(Rcbridge.rbPerformanceManualRetryRemotes()) else recoverableRemotes()
         if (remotes.length() == 0) return@read
         val configs = RcloneRpc.remoteConfigs
         for (i in 0 until remotes.length()) {

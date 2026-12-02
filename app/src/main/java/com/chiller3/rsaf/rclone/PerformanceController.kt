@@ -110,6 +110,7 @@ object PerformanceController {
         }
         if (transition != null) persist(transition)
         val error = RbError()
+        if (name == "retry") VfsCache.initDirtyRemotes(includeConflicts = true)
         if (!Rcbridge.rbPerformanceAction(name, error)) {
             if (transition != null) persist(previous)
             throw error.toException("rbPerformanceAction")

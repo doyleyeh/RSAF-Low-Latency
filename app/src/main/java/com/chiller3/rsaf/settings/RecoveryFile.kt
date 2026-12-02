@@ -35,8 +35,8 @@ internal data class RecoveryFile(
         val sha256 = snapshot.getString("sha256")
         val token = snapshot.getString("token")
         require(sha256.matches(Regex("[0-9a-f]{64}")) && token.isNotBlank())
-        return DiscardSnapshot(this, sha256, token)
+        return DiscardSnapshot(this, sha256, token, snapshot.optBoolean("needsBackup"))
     }
 }
 
-internal class DiscardSnapshot(val file: RecoveryFile, val sha256: String, val token: String)
+internal class DiscardSnapshot(val file: RecoveryFile, val sha256: String, val token: String, val needsBackup: Boolean)

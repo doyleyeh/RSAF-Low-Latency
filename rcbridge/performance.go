@@ -310,7 +310,7 @@ func diskEntries(root string, skip ...map[string]bool) map[string]*persistedEntr
 			r, _, _ := strings.Cut(key, "/")
 			entry := result[key]
 			if entry == nil {
-				entry = &persistedEntry{remote: r, rel: rel, root: root}
+				entry = &persistedEntry{remote: strings.TrimPrefix(r, aliasCachePrefix), rel: rel, root: root}
 				result[key] = entry
 			}
 			if walkErr != nil || d == nil || !d.Type().IsRegular() {
@@ -395,13 +395,18 @@ func RbRecoveryList() string {
 }
 
 // Takes ownership of a caller-opened destination fd. The UI excludes this provider as destination.
-func RbRecoveryExport(id string, destFd int, errOut *RbError) bool {
+func RbRecoveryExport(id string, destFd int, errOut *RbError) (success bool) {
 	out := os.NewFile(uintptr(destFd), "recovery-export")
 	if out == nil {
 		assignError(errOut, syscall.EBADF, syscall.EBADF)
 		return false
 	}
-	defer out.Close()
+	defer func() {
+		if err := out.Close(); err != nil && success {
+			assignError(errOut, err, syscall.EIO)
+			success = false
+		}
+	}()
 	namespace.Lock()
 	defer namespace.Unlock()
 	// Hold the VFS lifecycle lock too, so a recovery scan cannot instantiate a writer during export.
@@ -456,7 +461,11 @@ func RbRecoveryExport(id string, destFd int, errOut *RbError) bool {
 		}
 	}
 	if err == nil {
-		err = out.Sync()
+		var dst os.FileInfo
+		dst, err = out.Stat()
+		if err == nil && dst.Mode().IsRegular() {
+			err = out.Sync()
+		}
 	}
 	if err != nil {
 		assignError(errOut, err, syscall.EIO)
@@ -466,9 +475,20 @@ func RbRecoveryExport(id string, destFd int, errOut *RbError) bool {
 }
 
 func RbPerformanceRecoveryRemotes() string {
+	return recoveryRemotes(false)
+}
+
+// An explicit retry can reconcile a conflict after the user restores the canonical file.
+func RbPerformanceManualRetryRemotes() string {
+	return recoveryRemotes(true)
+}
+
+func recoveryRemotes(includeConflicts bool) string {
 	seen := map[string]bool{}
 	for _, e := range diskEntries(config.GetCacheDir()) {
-		if e.protected && e.remote != "" {
+		if e.valid && e.data && e.info.Dirty && !e.info.Editing && !e.info.WriterOpen &&
+			e.info.ValidRanges() && e.info.Size == e.bytes && e.remote != "" &&
+			(includeConflicts || e.info.Issue != "conflict-copy") {
 			seen[e.remote] = true
 		}
 	}

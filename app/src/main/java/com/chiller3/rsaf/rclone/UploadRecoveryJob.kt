@@ -51,7 +51,8 @@ class UploadRecoveryJob : JobService() {
                             return@withContext VfsCache.hasRecoverableRemotes()
                         }
                         if (!PerformanceController.online || SystemClock.elapsedRealtime() >= deadline) {
-                            return@withContext true
+                            return@withContext VfsCache.hasRecoverableRemotes() ||
+                                    VfsCache.syncUploadProgress(null).uploading > 0
                         }
                         delay(3_000)
                     }

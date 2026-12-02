@@ -152,21 +152,18 @@ object RcloneConfig {
                 input.copyTo(out)
             }
 
-            PerformanceController.ifConfigurationIdle {
+            RemoteDocuments.change(needsIdle = true) {
                 synchronized(globalStateLock) {
                     try {
                         setConfigLocked(tempConfig.toString(), password)
                         loadLocked(true)
+                        setDefaultConfigLocked()
+                        saveLocked()
                     } catch (e: Exception) {
-                        // Restore prior configuration if import fails
                         setDefaultConfigLocked()
                         loadLocked(false)
                         throw e
                     }
-
-                    // Otherwise, commit new config
-                    setDefaultConfigLocked()
-                    saveLocked()
                 }
             }
         }
@@ -207,7 +204,7 @@ object RcloneConfig {
         }
     }
 
-    fun createAndroidDrive(remote: String, account: String, folder: String) {
+    fun createAndroidDrive(remote: String, account: String, folder: String) = RemoteDocuments.change(needsIdle = false) {
         synchronized(globalStateLock) {
             val error = RbError()
             if (!Rcbridge.rbCreateAndroidDrive(remote, account, folder, error)) {
@@ -224,8 +221,9 @@ object RcloneConfig {
         }
     }
 
-    fun copyRemote(oldRemote: String, newRemote: String) {
+    fun copyRemote(oldRemote: String, newRemote: String) = RemoteDocuments.change(needsIdle = false) {
         synchronized(globalStateLock) {
+            require(newRemote !in RcloneRpc.remoteNames) { "The destination connection already exists." }
             Rcbridge.rbConfigCopySection(oldRemote, newRemote)
             saveLocked()
         }

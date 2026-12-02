@@ -19,9 +19,11 @@ Mihon keeps downloaded chapters under `downloads/` and automatic backups under `
 
 **Download a chapter.** In a series from a source you already use, tap the download icon next to a chapter. With Mihon’s default CBZ option, look for the finished archive in `Mihon/downloads/<source>/<series>/`. A chapter can finish in Mihon while RSAF still has work to upload. Open the final CBZ from Drive on another device to check the cloud copy.
 
-**What was tested.** On Android 15, stock Mihon 0.21.3 retained read/write access to an RSAF folder, rendered three pages from a local CBZ, and wrote a readable library backup. Its chapter downloader also produced a finished CBZ whose three images matched the test source byte for byte. These Mihon checks used RSAF with an isolated local backend. A live Google Drive transfer from Mihon remains unverified.
+**What was tested.** The maintainer reports successful use of Mihon with their Drive connection on a physical phone. In a separate automated test on Android 15 with an isolated local backend, stock Mihon 0.21.3 retained read/write access, displayed three local CBZ pages and produced a readable backup. Its downloaded chapter contained three images that matched the test source byte for byte.
 
 ## Using EhViewer or another app
+
+**Sharing one Drive connection between readers.** Connect the parent library folder once in RSAF. In EhViewer’s picker, select its own subfolder, for example `Reader Library/Ehviewer`. In Mihon’s picker, select the sibling `Reader Library/Mihon`. Choose **Use this folder → Allow** in each app. Both readers can use their respective folder at the same time. This layout needs one RSAF remote and one Google sign-in. Granting each reader only its own folder also keeps its downloads, backups and cleanup operations within that selection.
 
 **Stock EhViewer 2.0.2.9.** Open the EhViewer navigation drawer → **Settings → Download → Download location → Document**. In Traditional Chinese the path is **設定 → 下載 → 下載路徑 → 檔案**. Choosing **Document** opens the Android document picker. The other button, **Continue** (**繼續**), opens EhViewer's local path selector. In the Android picker, open its side menu **☰**, select `GalleryDrive` (or your remote name), browse to the intended gallery parent, and tap **Use this folder → Allow**. If the remote already starts at your gallery parent, select that folder where the picker permits it. Keep RSAF's **Add file extension** switch on.
 

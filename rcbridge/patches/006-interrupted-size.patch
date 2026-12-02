@@ -1,0 +1,12 @@
+diff --git a/vfs/vfscache/item.go b/vfs/vfscache/item.go
+--- a/vfs/vfscache/item.go
++++ b/vfs/vfscache/item.go
+@@ -168,6 +168,8 @@ func newItem(c *Cache, name string) (item *Item) {
+ 		item.recoveryErr = errors.New("cache data missing metadata")
+ 	case exists && statErr != nil && item.info.Dirty:
+ 		item.recoveryErr = errors.New("pending cache data missing")
++	case c.opt.SafeWriteback && exists && statErr == nil && item.info.InterruptedWriter():
++		item.recoveryErr = errInterruptedWriter
+ 	case c.opt.SafeWriteback && exists && statErr == nil && item.info.Size != fi.Size() && item.info.Dirty:
+ 		item.recoveryErr = errors.New("pending cache size differs from durable metadata")
+ 	case c.opt.SafeWriteback && exists && !item.info.ValidRanges():

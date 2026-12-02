@@ -33,17 +33,18 @@ type interruptedSnapshot struct {
 	Size           int64  `json:"size"`
 	SHA256         string `json:"sha256"`
 	Token          string `json:"token"`
+	NeedsBackup    bool   `json:"needsBackup"`
 }
 
 var recoveryKey = sync.OnceValue(rand.Text)
 
 func recoveryLocation(rel string) string {
 	remote, name, _ := strings.Cut(encoder.OS.ToStandardPath(filepath.ToSlash(rel)), "/")
-	return remote + ":/" + name
+	return strings.TrimPrefix(remote, aliasCachePrefix) + ":/" + name
 }
 
 func (e *persistedEntry) interrupted() bool {
-	return e != nil && e.data && e.meta && e.valid && e.info.InterruptedWriter() && e.info.Size == e.bytes
+	return e != nil && e.data && e.meta && e.valid && e.info.InterruptedWriter()
 }
 
 // With --vfs-links, the cache keeps rclone's link suffix but the SAF node omits it.
@@ -63,6 +64,7 @@ func withInterrupted(e *persistedEntry, discard bool, local func() error) error 
 	var name string
 	data := comparablePath(filepath.Join(canonicalRoot(e.root), "vfs", e.rel))
 	remote, path, _ := strings.Cut(encoder.OS.ToStandardPath(filepath.ToSlash(e.rel)), "/")
+	remote = strings.TrimPrefix(remote, aliasCachePrefix)
 	if path == "" || hasHandle(remote+":", path) {
 		return syscall.EBUSY
 	}
@@ -168,9 +170,10 @@ func currentSnapshot(root *os.Root, id string, e *persistedEntry) (interruptedSn
 		return s, syscall.ESTALE
 	}
 	decoded.Info.Dirty, decoded.Info.Size = *decoded.Dirty, *decoded.Size
-	if !decoded.InterruptedWriter() || *decoded.Size != e.bytes {
+	if !decoded.InterruptedWriter() || *decoded.Size != e.info.Size {
 		return s, syscall.ESTALE
 	}
+	s.NeedsBackup = *decoded.Size != e.bytes
 	s.SHA256 = hex.EncodeToString(payload)
 	s.journalReceipt = journalReceipt(e.rel, metaID, meta)
 	mac := hmac.New(sha256.New, []byte(recoveryKey()))
@@ -231,6 +234,11 @@ func RbRecoverySnapshot(id string, errOut *RbError) string {
 }
 
 func RbRecoveryDiscard(id, token string, errOut *RbError) bool {
+	return RbRecoveryDiscardWithBackup(id, token, "", errOut)
+}
+
+// For a torn size change, Android reads the independent export and supplies its SHA-256.
+func RbRecoveryDiscardWithBackup(id, token, backupSHA256 string, errOut *RbError) bool {
 	err := selectedInterrupted(id, true, func(root *os.Root, e *persistedEntry) error {
 		s, err := currentSnapshot(root, id, e)
 		if err != nil {
@@ -238,6 +246,9 @@ func RbRecoveryDiscard(id, token string, errOut *RbError) bool {
 		}
 		if !hmac.Equal([]byte(token), []byte(s.Token)) {
 			return syscall.ESTALE
+		}
+		if s.NeedsBackup && backupSHA256 != s.SHA256 {
+			return syscall.EPERM
 		}
 		return discardLocal(root, e.rel, s.journalReceipt, syncDirectory)
 	})

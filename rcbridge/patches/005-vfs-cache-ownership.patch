@@ -1,0 +1,24 @@
+diff --git a/vfs/vfscommon/options.go b/vfs/vfscommon/options.go
+--- a/vfs/vfscommon/options.go
++++ b/vfs/vfscommon/options.go
+@@ -185,6 +185,7 @@
+ type Options struct {
+ 	InitiallyPaused bool `config:"-"`
+ 	SafeWriteback   bool `config:"-"`
++	CacheNamespace  string `config:"-"` // private cache root for an independent SAF view
+ 
+ 	NoSeek             bool          `config:"no_seek"`        // don't allow seeking if set
+ 	NoChecksum         bool          `config:"no_checksum"`    // don't check checksums if set
+diff --git a/vfs/vfscache/cache.go b/vfs/vfscache/cache.go
+--- a/vfs/vfscache/cache.go
++++ b/vfs/vfscache/cache.go
+@@ -100,6 +100,9 @@
+ 		}
+ 	}
+ 	relativeDirPath = fremote.Name() + "/" + relativeDirPath
++	if opt.CacheNamespace != "" {
++		relativeDirPath = opt.CacheNamespace
++	}
+ 	relativeDirPath = clean(relativeDirPath)
+ 	relativeDirOSPath := toOSPath(relativeDirPath)
+ 

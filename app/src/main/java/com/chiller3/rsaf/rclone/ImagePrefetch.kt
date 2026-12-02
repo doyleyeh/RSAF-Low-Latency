@@ -67,6 +67,12 @@ internal object ImagePrefetch {
         while (listings.size > 4) listings.remove(listings.entries.first().key)
     }
 
+    @Synchronized fun reset() {
+        listings.clear()
+        lastRequest = null
+        generation++
+    }
+
     @Synchronized fun invalidate(parent: String) {
         listings.keys.removeAll { it.parent == parent }
         generation++
@@ -120,7 +126,7 @@ internal object ImagePrefetch {
     private fun warm(page: ImagePage, version: Long): Boolean {
         val error = RbError()
         val file = PerformanceController.providerLock.read {
-            if (!Rcbridge.rbPerformanceCanPrefetch(page.doc)) return false
+            if (synchronized(this) { generation != version } || !Rcbridge.rbPerformanceCanPrefetch(page.doc)) return false
             Rcbridge.rbDocOpen(page.doc, OsConstants.O_RDONLY.toLong(), 0, error)
         } ?: return false
         try {

@@ -52,6 +52,8 @@ import (
 )
 
 const (
+	// The leading exclamation is outside rclone's configured-remote alphabet.
+	aliasCachePrefix     = "!rsaf-alias-"
 	rsafLegacyVfsCaching = "rsaf:vfs_caching"
 	rsafVfsPrefix        = "rsaf:vfs:"
 )
@@ -547,12 +549,27 @@ func RbConfigLoad(deleteCacheDir bool, errOut *RbError) bool {
 			var vfsCacheMode vfscommon.CacheMode
 			if isCaching {
 				vfsCacheMode = vfscommon.CacheModeWrites
+				if managesDrive(section + ":") {
+					vfsCacheMode = vfscommon.CacheModeFull
+				}
 			} else {
 				vfsCacheMode = vfscommon.CacheModeOff
+				if managesDrive(section + ":") {
+					config.Data().SetValue(section, "rsaf:performance_disabled", "true")
+				}
 			}
 
 			config.Data().SetValue(section, rsafVfsPrefix+"vfs_cache_mode", vfsCacheMode.String())
 			config.Data().DeleteKey(section, rsafLegacyVfsCaching)
+		}
+		// Older releases already converted the legacy switch to an explicit
+		// non-full cache mode. Preserve that choice as an unmanaged Drive.
+		if _, selected := config.Data().GetValue(section, "rsaf:performance_disabled"); !selected && managesDrive(section+":") {
+			mode, _ := config.Data().GetValue(section, rsafVfsPrefix+"vfs_cache_mode")
+			switch strings.ToLower(mode) {
+			case "off", "minimal", "writes":
+				config.Data().SetValue(section, "rsaf:performance_disabled", "true")
+			}
 		}
 	}
 
@@ -817,6 +834,17 @@ func getVfs(remote string) (*vfs.VFS, error) {
 		}
 
 		ctx := context.Background()
+		// An alias resolves to its target Fs. rclone's default cache path then
+		// overlaps the direct remote, so its independent cleaner can erase a
+		// pending edit. Keep old direct caches at their existing recovery path.
+		section, err := fspath.Parse(remote)
+		if err != nil {
+			return nil, err
+		}
+		kind, _ := config.Data().GetValue(section.Name, "type")
+		if kind == "alias" || section.Name != f.Name() {
+			opts.CacheNamespace = aliasCachePrefix + section.Name
+		}
 		if managed {
 			configureDriveOpts(&opts, overrides, spec)
 			if err := validateDriveOpts(&opts); err != nil {
@@ -1033,6 +1061,12 @@ func newDirEntry(fi os.FileInfo, doc string, docIsParent bool) RbDirEntry {
 func RbDocListDir(doc string, errOut *RbError) *RbDirEntryList {
 	namespace.RLock()
 	defer namespace.RUnlock()
+	release, err := reserveDocuments(false, doc)
+	if err != nil {
+		assignError(errOut, err, syscall.EINVAL)
+		return nil
+	}
+	defer release()
 	v, path, err := getVfsForDoc(doc)
 	if err != nil {
 		assignError(errOut, err, syscall.EINVAL)
@@ -1059,6 +1093,12 @@ func RbDocListDir(doc string, errOut *RbError) *RbDirEntryList {
 func RbDocStat(doc string, errOut *RbError) *RbDirEntry {
 	namespace.RLock()
 	defer namespace.RUnlock()
+	release, err := reserveDocuments(false, doc)
+	if err != nil {
+		assignError(errOut, err, syscall.EINVAL)
+		return nil
+	}
+	defer release()
 	v, path, err := getVfsForDoc(doc)
 	if err != nil {
 		assignError(errOut, err, syscall.EINVAL)
@@ -1079,6 +1119,12 @@ func RbDocStat(doc string, errOut *RbError) *RbDirEntry {
 func RbDocMkdir(doc string, perms int, errOut *RbError) bool {
 	namespace.RLock()
 	defer namespace.RUnlock()
+	release, err := reserveDocuments(true, doc)
+	if err != nil {
+		assignError(errOut, err, syscall.EINVAL)
+		return false
+	}
+	defer release()
 	v, path, err := getVfsForDoc(doc)
 	if err != nil {
 		assignError(errOut, err, syscall.EINVAL)
@@ -1115,8 +1161,14 @@ func RbDocMkdir(doc string, perms int, errOut *RbError) bool {
 // heavy use of custom (string) errors. Aside from EEXIST, errors cannot be
 // relied on for making decisions (eg. for TOCTOU avoidance).
 func RbDocRename(sourceDoc string, targetDoc string, errOut *RbError) bool {
-	namespace.Lock()
-	defer namespace.Unlock()
+	namespace.RLock()
+	defer namespace.RUnlock()
+	release, err := reserveDocuments(true, sourceDoc, targetDoc)
+	if err != nil {
+		assignError(errOut, err, syscall.EINVAL)
+		return false
+	}
+	defer release()
 	if err := checkMutation(sourceDoc, targetDoc); err != nil {
 		assignError(errOut, err, syscall.EBUSY)
 		return false
@@ -1148,8 +1200,14 @@ func RbDocRename(sourceDoc string, targetDoc string, errOut *RbError) bool {
 
 // Delete a document (optionally recursively).
 func RbDocRemove(doc string, recurse bool, errOut *RbError) bool {
-	namespace.Lock()
-	defer namespace.Unlock()
+	namespace.RLock()
+	defer namespace.RUnlock()
+	release, err := reserveDocuments(true, doc)
+	if err != nil {
+		assignError(errOut, err, syscall.EINVAL)
+		return false
+	}
+	defer release()
 	if err := checkMutation(doc); err != nil {
 		assignError(errOut, err, syscall.EBUSY)
 		return false
@@ -1189,8 +1247,14 @@ func RbDocRemove(doc string, recurse bool, errOut *RbError) bool {
 // This uses server-side copying/moving if it's supported by the remote backend.
 // Otherwise, it falls back to downloading and reuploading the data.
 func RbDocCopyOrMove(sourceDoc string, targetDoc string, copy bool, errOut *RbError) bool {
-	namespace.Lock()
-	defer namespace.Unlock()
+	namespace.RLock()
+	defer namespace.RUnlock()
+	release, err := reserveDocuments(true, sourceDoc, targetDoc)
+	if err != nil {
+		assignError(errOut, err, syscall.EINVAL)
+		return false
+	}
+	defer release()
 	if err := checkMutation(sourceDoc, targetDoc); err != nil {
 		assignError(errOut, err, syscall.EBUSY)
 		return false
@@ -1283,6 +1347,12 @@ type RbFile struct {
 func RbDocOpen(doc string, flags int, mode int, errOut *RbError) *RbFile {
 	namespace.RLock()
 	defer namespace.RUnlock()
+	release, err := reserveDocuments(false, doc)
+	if err != nil {
+		assignError(errOut, err, syscall.EINVAL)
+		return nil
+	}
+	defer release()
 	v, path, err := getVfsForDoc(doc)
 	if err != nil {
 		assignError(errOut, err, syscall.EINVAL)

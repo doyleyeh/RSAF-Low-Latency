@@ -28,6 +28,8 @@ If an app stops while writing a page, RSAF may retain a partial copy on the phon
 
 The discard action applies to a recognized interrupted writer. Use the conflict procedure below if RSAF created a conflict copy.
 
+If the interruption happened while the file was growing or shrinking, its on-disk length can differ from the last saved size. Export the partial copy to another provider first. In the discard dialog, tap **Verify exported copy** and choose that saved file. RSAF compares its SHA-256 with the protected bytes and enables **Discard local write** when the two match. The final confirmation checks that the local entry still matches the one you reviewed.
+
 RSAF reads the selected file once to show its checksum and again when you confirm. A very large file can briefly delay other file requests during either read. If the app reports that the bytes were removed but cleanup needs a restart, close open files and reopen RSAF after restarting it. RSAF will use its saved recovery record to finish cleanup.
 
 ## Reconcile a verified conflict copy

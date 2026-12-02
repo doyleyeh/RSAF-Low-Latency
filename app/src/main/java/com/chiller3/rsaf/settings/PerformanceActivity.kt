@@ -4,6 +4,7 @@ package com.chiller3.rsaf.settings
 import android.text.format.Formatter
 import android.system.ErrnoException
 import android.system.OsConstants
+import android.os.ParcelFileDescriptor
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -52,6 +53,7 @@ import com.chiller3.rsaf.rclone.PerformanceController
 import com.chiller3.rsaf.rclone.PerformanceField
 import com.chiller3.rsaf.rclone.PerformanceOptions
 import com.chiller3.rsaf.rclone.PerformanceProfile
+import com.chiller3.rsaf.rclone.RemoteDocuments
 import com.chiller3.rsaf.ui.AppScreen
 import com.chiller3.rsaf.ui.theme.AppTheme
 import kotlinx.coroutines.CancellationException
@@ -61,6 +63,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.IOException
+import java.security.MessageDigest
+import kotlin.concurrent.read
 
 class PerformanceActivity : BaseActivity() {
     @Composable override fun ActivityContent() {
@@ -85,6 +89,7 @@ private fun PerformanceScreen(onBack: () -> Unit) {
     var pendingRecoveryId by rememberSaveable { mutableStateOf<String?>(null) }
     var recoveryFiles by remember { mutableStateOf<List<RecoveryFile>?>(null) }
     var discard by remember { mutableStateOf<DiscardSnapshot?>(null) }
+    var verifiedBackup by remember(discard) { mutableStateOf<String?>(null) }
     var recoveryMessage by remember { mutableStateOf<String?>(null) }
     var message by rememberSaveable { mutableStateOf<String?>(null) }
     val profile = PerformanceProfile.valueOf(preset)
@@ -168,8 +173,14 @@ private fun PerformanceScreen(onBack: () -> Unit) {
                     ?: throw IOException(resources.getString(R.string.performance_recovery_unavailable))
                 output.use {
                     val error = RbError()
-                    if (!Rcbridge.rbRecoveryExport(id, it.detachFd().toLong(), error)) {
-                        throw error.toException("Recovery copy incomplete")
+                    try {
+                        val fd = ParcelFileDescriptor.dup(it.fileDescriptor).detachFd()
+                        if (!Rcbridge.rbRecoveryExport(id, fd.toLong(), error)) {
+                            throw error.toException("Recovery copy incomplete")
+                        }
+                    } catch (e: Exception) {
+                        it.closeWithError("Recovery copy incomplete")
+                        throw e
                     }
                 }
             }) { recoveryMessage = resources.getString(R.string.performance_recovery_saved) }
@@ -181,10 +192,12 @@ private fun PerformanceScreen(onBack: () -> Unit) {
             require(tree.authority == BuildConfig.DOCUMENTS_AUTHORITY) {
                 resources.getString(R.string.drive_replacement_wrong_provider)
             }
-            val error = RbError()
-            val doc = android.provider.DocumentsContract.getTreeDocumentId(tree)
-            if (!Rcbridge.rbVerifyConditionalWrites(doc, error)) {
-                throw IOException(resources.getString(R.string.drive_replacement_unverified))
+            PerformanceController.providerLock.read {
+                val error = RbError()
+                val doc = RemoteDocuments.toNative(android.provider.DocumentsContract.getTreeDocumentId(tree))
+                if (!Rcbridge.rbVerifyConditionalWrites(doc, error)) {
+                    throw IOException(resources.getString(R.string.drive_replacement_unverified))
+                }
             }
         }
     }
@@ -195,7 +208,29 @@ private fun PerformanceScreen(onBack: () -> Unit) {
 
     val snapshot = discard
     if (snapshot != null) {
-        AlertDialog(onDismissRequest = { discard = null },
+        val chooseBackup = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) {
+                verifiedBackup = null
+                if (uri.authority == BuildConfig.DOCUMENTS_AUTHORITY) {
+                    recoveryMessage = resources.getString(R.string.performance_recovery_destination)
+                } else recoveryOperation({
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    val buffer = ByteArray(64 * 1024)
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        while (true) {
+                            val n = input.read(buffer)
+                            if (n < 0) break
+                            digest.update(buffer, 0, n)
+                        }
+                    } ?: throw IOException("Cannot open backup")
+                    digest.digest().joinToString("") { "%02x".format(it) }
+                }) { hash ->
+                    if (hash == snapshot.sha256) verifiedBackup = hash
+                    else recoveryMessage = resources.getString(R.string.performance_backup_mismatch)
+                }
+            }
+        }
+        AlertDialog(onDismissRequest = { if (!busy) discard = null },
             title = { Text(stringResource(R.string.performance_discard_title)) },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -203,20 +238,28 @@ private fun PerformanceScreen(onBack: () -> Unit) {
                     Text(stringResource(R.string.performance_discard_warning,
                         Formatter.formatShortFileSize(context, snapshot.file.size)))
                     Text(stringResource(R.string.performance_discard_digest, snapshot.sha256))
+                    if (snapshot.needsBackup) {
+                        Text(stringResource(R.string.performance_backup_required))
+                        TextButton(enabled = !busy, onClick = { chooseBackup.launch(arrayOf("*/*")) }) {
+                            Text(stringResource(R.string.performance_select_backup))
+                        }
+                        recoveryMessage?.let { Text(it) }
+                    }
                 }
             }, confirmButton = {
-                TextButton(onClick = {
+                TextButton(enabled = !busy && (!snapshot.needsBackup || verifiedBackup != null), onClick = {
+                    val backup = verifiedBackup.orEmpty()
                     discard = null
                     recoveryFiles = null
                     recoveryOperation({
                         val error = RbError()
-                        if (!Rcbridge.rbRecoveryDiscard(snapshot.file.id, snapshot.token, error)) {
+                        if (!Rcbridge.rbRecoveryDiscardWithBackup(snapshot.file.id, snapshot.token, backup, error)) {
                             throw error.toException("Discard interrupted write")
                         }
                     }, discarding = true) { recoveryMessage = resources.getString(R.string.performance_discard_done) }
                 }) { Text(stringResource(R.string.performance_discard_confirm), color = MaterialTheme.colorScheme.error) }
             }, dismissButton = {
-                TextButton(onClick = { discard = null }) { Text(stringResource(android.R.string.cancel)) }
+                TextButton(enabled = !busy, onClick = { discard = null }) { Text(stringResource(android.R.string.cancel)) }
             })
     } else recoveryFiles?.let { files ->
         AlertDialog(onDismissRequest = { if (!busy) recoveryFiles = null },

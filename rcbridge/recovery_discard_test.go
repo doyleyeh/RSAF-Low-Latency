@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -115,7 +116,6 @@ func TestRefuseOtherRecoveryClasses(t *testing.T) {
 	}{
 		{"sealed", vfscache.Info{Dirty: true, Size: 4}},
 		{"clean", vfscache.Info{WriterOpen: true, Size: 4}},
-		{"mismatch", vfscache.Info{Dirty: true, Editing: true, Size: 5}},
 		{"reserved", vfscache.Info{Dirty: true, WriterOpen: true, Size: 4, CommitID: "reserved"}},
 		{"conflict", vfscache.Info{Dirty: true, WriterOpen: true, Size: 4, Issue: "conflict-copy"}},
 	} {
@@ -125,6 +125,41 @@ func TestRefuseOtherRecoveryClasses(t *testing.T) {
 		require.False(t, RbRecoveryDiscard(id, "", &fault))
 		require.FileExists(t, filepath.Join(dir, "vfs", "remote", test.name))
 	}
+}
+
+func TestTornWriteRequiresVerifiedExport(t *testing.T) {
+	dir := recoverySandbox(t)
+	id := recoveryPair(t, dir, "reader/page", "extended", vfscache.Info{Dirty: true, Editing: true, WriterOpen: true, Size: 4})
+	s := recoverySnap(t, id)
+	require.True(t, s.NeedsBackup)
+	var fault RbError
+	require.False(t, RbRecoveryDiscard(id, s.Token, &fault))
+	require.False(t, RbRecoveryDiscardWithBackup(id, s.Token, "different", &fault))
+	require.True(t, RbPerformanceBusy())
+
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	defer r.Close()
+	fd, err := syscall.Dup(int(w.Fd()))
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	require.True(t, RbRecoveryExport(id, fd, &fault), "export error %d", fault.Code)
+	backup, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.Equal(t, []byte("extended"), backup)
+	digest := sha256.Sum256(backup)
+	require.True(t, RbRecoveryDiscardWithBackup(id, s.Token, hex.EncodeToString(digest[:]), &fault))
+	require.False(t, RbPerformanceBusy())
+}
+
+func TestRecoveryOnlySchedulesSealedUploads(t *testing.T) {
+	dir := recoverySandbox(t)
+	recoveryPair(t, dir, "manual/page", "held", vfscache.Info{Dirty: true, WriterOpen: true, Size: 4})
+	recoveryPair(t, dir, "torn/page", "extended", vfscache.Info{Dirty: true, Size: 4})
+	recoveryPair(t, dir, "retry/page", "held", vfscache.Info{Dirty: true, Size: 4})
+	recoveryPair(t, dir, "conflict/page", "held", vfscache.Info{Dirty: true, Size: 4, Issue: "conflict-copy"})
+	require.JSONEq(t, `["retry"]`, RbPerformanceRecoveryRemotes())
+	require.JSONEq(t, `["conflict","retry"]`, RbPerformanceManualRetryRemotes())
 }
 
 func TestInterruptedDiscardRestart(t *testing.T) {

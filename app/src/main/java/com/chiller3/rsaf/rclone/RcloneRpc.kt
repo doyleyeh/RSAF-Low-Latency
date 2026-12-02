@@ -168,12 +168,9 @@ object RcloneRpc {
     }
 
     /** Delete a remote from the configuration. */
-    fun deleteRemote(remote: String) = PerformanceController.ifConfigurationIdle {
+    fun deleteRemote(remote: String) = RemoteDocuments.change(needsIdle = true) {
         invoke("config/delete", JSONObject(mapOf("name" to remote)))
-
-        // The RPC call will not clear out fs/vfs caches, so we'll do that manually here. Otherwise,
-        // we might reference stale data if the user creates a new remote with the same name.
-        Rcbridge.rbCacheClearRemote("$remote:", true)
+        Unit
     }
 
     @Suppress("unused")
@@ -408,10 +405,7 @@ object RcloneRpc {
                 "config/update"
             }
 
-            val output = if (editingExisting) {
-                // Generic reconfiguration can change the Drive account, root or backend identity.
-                PerformanceController.ifConfigurationIdle { invoke(method, input) }
-            } else {
+            val output = RemoteDocuments.change(needsIdle = !isProviderQuestion) {
                 invoke(method, input)
             }
 

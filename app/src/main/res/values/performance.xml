@@ -31,6 +31,9 @@
     <string name="performance_discard_warning">This permanently removes the selected local recovery data (%1$s) and cancels its pending write. To keep these bytes, choose Cancel and export a copy first.</string>
     <string name="performance_discard_digest">Local SHA-256 · %1$s</string>
     <string name="performance_discard_confirm">Discard local write</string>
+    <string name="performance_backup_required">The file size changed during the interruption. Export the partial copy, then select it here so RSAF can verify its contents before discarding the local write.</string>
+    <string name="performance_select_backup">Verify exported copy</string>
+    <string name="performance_backup_mismatch">The selected copy has different contents. The local write is still protected.</string>
     <string name="performance_discard_done">The interrupted local write was discarded.</string>
     <string name="performance_discard_finishing">The selected local recovery data was removed. Restart RSAF to finish checking its recovery record.</string>
     <string name="performance_recovery_empty">No protected local files were found.</string>
