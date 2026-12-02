@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 )
 
 func prepare(root, goExe string) error {
@@ -138,8 +139,8 @@ func prepare(root, goExe string) error {
 		}
 		if _, err = os.Stat(filepath.Join(target, stampFile)); errors.Is(err, fs.ErrNotExist) {
 			// Gradle creates declared output directories before running the task.
-			// Remove only an empty directory; preserve every unmarked user's file.
-			if err := os.Remove(target); err != nil {
+			// A directory-only removal also preserves a file concurrently placed here.
+			if err := syscall.Rmdir(target); err != nil {
 				return fmt.Errorf("refusing to replace unmarked directory: %w", err)
 			}
 			return os.Rename(staging, target)
