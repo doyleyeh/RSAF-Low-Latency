@@ -39,7 +39,7 @@ RSAF reads the selected file once to show its checksum and again when you confir
 
 **Two items share the same name.** Drive can keep two distinct files with the same name in one folder. If the dashboard shows `duplicate-name`, keep the local copy and compare both Drive items from another device. Rename the competing item to a distinct name. Once the intended file has an unambiguous path, choose **Retry failed uploads**.
 
-**A reader created an empty file before it wrote the contents.** RSAF recognizes an untouched empty file it created and can put the finished contents at the requested name. On a Drive connection where RSAF cannot verify conditional metadata updates, it can keep the original empty object under a name beginning with `.rsaf-empty-`. Verify the finished file independently before removing an empty sibling. A competing edit is preserved for review.
+**A reader created an empty file before it wrote the contents.** RSAF recognizes an untouched empty file it created and can put the finished contents at the requested name. On a Drive connection where RSAF cannot verify conditional metadata updates, it can keep the original object under a name beginning with `.rsaf-empty-`. If another device edited that object, the sibling can contain that device’s changes. Open both files in Drive and check their contents before removing either one.
 
 The finished file can have a different Drive file ID from the empty one. If you need a link to a chapter or want to share it individually, wait until the upload finishes and share the completed file from Drive. A link, comment or permission attached to the empty file stays with that object. The reader’s Android permission applies to its selected folder and continues to cover the completed file.
 

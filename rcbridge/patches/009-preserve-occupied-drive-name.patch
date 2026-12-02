@@ -1,0 +1,136 @@
+diff --git a/backend/drive/safe_reservation.go b/backend/drive/safe_reservation.go
+--- a/backend/drive/safe_reservation.go
++++ b/backend/drive/safe_reservation.go
+@@ -27,13 +27,13 @@
+ func (ambiguousName) SafetyIssue() string { return "duplicate-name" }
+ 
+ // Drive allows duplicate titles. Include every page and fail closed on incomplete results.
+-func (f *Fs) SafeCheckName(ctx context.Context, id, name string) error {
++// Two entries suffice to distinguish ambiguous, occupied and vacant names.
++func (f *Fs) visibleNameIDs(ctx context.Context, name string) ([]string, error) {
+ 	leaf, parent, err := f.dirCache.FindPath(ctx, name, false)
+ 	if err != nil {
+-		return err
+-	}
+-	count := 0
+-	same := false
++		return nil, err
++	}
++	var ids []string
+ 	_, err = f.listChecked(ctx, []string{actualID(parent)}, leaf, false, false, f.opt.TrashedOnly, false, true, func(e *driveapi.File) bool {
+ 		if e.Name != leaf {
+ 			_, exported, _, _ := f.findExportFormat(ctx, e)
+@@ -41,17 +41,32 @@
+ 				return false
+ 			}
+ 		}
+-		count++
+-		same = e.Id == id
+-		return count > 1
++		ids = append(ids, e.Id)
++		return len(ids) >= 2
+ 	})
++	return ids, err
++}
++
++func (f *Fs) SafeCheckName(ctx context.Context, id, name string) error {
++	ids, err := f.visibleNameIDs(ctx, name)
+ 	if err != nil {
+ 		return err
+ 	}
+-	if count != 1 || !same {
++	if len(ids) != 1 || ids[0] != id {
+ 		return ambiguousName{}
+ 	}
+ 	return nil
++}
++
++// A third writer may have claimed the canonical name since the park. Leave
++// their file and the separately edited parked object intact in that case.
++func (f *Fs) restoreParkedName(ctx context.Context, name string, parked *driveapi.File) error {
++	ids, err := f.visibleNameIDs(ctx, name)
++	if err != nil || len(ids) != 0 {
++		return err
++	}
++	_, err = f.reservationMetadata(ctx, parked.Id, &driveapi.File{Name: f.opt.Enc.FromStandardName(path.Base(name))}, strongValidator(parked))
++	return err
+ }
+ 
+ func (f *Fs) reservationInfo(ctx context.Context, id string) (*driveapi.File, error) {
+@@ -133,8 +148,7 @@
+ 		if emptyReservation(old, base) {
+ 			return true, nil
+ 		}
+-		_, err = f.reservationMetadata(ctx, base, &driveapi.File{Name: f.opt.Enc.FromStandardName(path.Base(name))}, strongValidator(old))
+-		return false, err
++		return false, f.restoreParkedName(ctx, name, old)
+ 	}
+ 	if !emptyReservation(old, base) || f.requireCommitLocation(ctx, name, base, old) != nil {
+ 		return false, nil
+@@ -198,8 +212,7 @@
+ 	}
+ 	// The metadata-only rename preserved a concurrently written payload. Move it back
+ 	// to the original visible name; the new user bytes are safe in their conflict sibling.
+-	_, err = f.reservationMetadata(ctx, base, &driveapi.File{Name: f.opt.Enc.FromStandardName(path.Base(name))}, strongValidator(retired))
+-	return false, err
++	return false, f.restoreParkedName(ctx, name, retired)
+ }
+ 
+ func (f *Fs) SafePromote(ctx context.Context, base, id, name, stage, fingerprint string, payload fs.Object) (fs.Object, bool, error) {
+diff --git a/backend/drive/safe_reservation_test.go b/backend/drive/safe_reservation_test.go
+--- a/backend/drive/safe_reservation_test.go
++++ b/backend/drive/safe_reservation_test.go
+@@ -23,9 +23,12 @@
+ 	for _, tc := range []struct {
+ 		name                     string
+ 		guarded, racing, loseAck bool
++		occupied, lostPark       bool
+ 	}{
+-		{"conditional metadata", true, false, false}, {"metadata without conditions", false, false, false},
+-		{"concurrent edit during rename", false, true, false}, {"lost promotion response", true, false, true},
++		{name: "conditional metadata", guarded: true}, {name: "metadata without conditions"},
++		{name: "concurrent edit during rename", racing: true}, {name: "lost promotion response", guarded: true, loseAck: true},
++		{name: "third file claims the canonical name", racing: true, occupied: true},
++		{name: "third file claims the name after a lost park response", racing: true, occupied: true, lostPark: true},
+ 	} {
+ 		t.Run(tc.name, func(t *testing.T) {
+ 			const base = "empty-id"
+@@ -87,7 +90,11 @@
+ 						v.AppProperties[k] = value
+ 					}
+ 					rev[key]++
+-					if tc.loseAck && !lost && key == id && change.Name == name {
++					didPark := key == base && change.Name == ".rsaf-empty-"+base
++					if tc.occupied && didPark {
++						files["third-id"] = newFile("third-id", name, "third writer")
++					}
++					if !lost && ((tc.loseAck && key == id && change.Name == name) || (tc.lostPark && didPark)) {
+ 						lost = true
+ 						http.Error(w, "response lost", http.StatusServiceUnavailable)
+ 						return
+@@ -110,7 +117,7 @@
+ 			require.True(t, owned)
+ 			payload := mockobject.New(name).WithContent([]byte(body), mockobject.SeekModeNone)
+ 			result, conflict, err := f.SafePromote(ctx, base, id, name, stage, fingerprint, payload)
+-			if tc.loseAck {
++			if tc.loseAck || tc.lostPark {
+ 				require.Error(t, err)
+ 				result, conflict, err = f.SafePromote(ctx, base, id, name, stage, fingerprint, payload)
+ 			}
+@@ -118,8 +125,15 @@
+ 			require.Equal(t, tc.racing, conflict)
+ 			require.EqualValues(t, len(body), result.Size())
+ 			if tc.racing {
+-				require.Equal(t, name, files[base].Name)
++				wantName := name
++				if tc.occupied {
++					wantName = ".rsaf-empty-" + base
++					require.NoError(t, f.SafeCheckName(ctx, "third-id", name))
++					require.Equal(t, fmt.Sprintf("%x", md5.Sum([]byte("third writer"))), files["third-id"].Md5Checksum)
++				}
++				require.Equal(t, wantName, files[base].Name)
+ 				require.EqualValues(t, 5, files[base].Size)
++				require.Equal(t, fmt.Sprintf("%x", md5.Sum([]byte("other"))), files[base].Md5Checksum)
+ 				require.Equal(t, stage, files[id].Name)
+ 			} else {
+ 				require.Equal(t, name, files[id].Name)
