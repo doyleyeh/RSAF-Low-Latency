@@ -25,10 +25,10 @@ index 30c5e5b..675a2a5 100644
  		for _, item := range files.Files {
 diff --git a/backend/drive/safe_reservation.go b/backend/drive/safe_reservation.go
 new file mode 100644
-index 0000000..cc07519
+index 0000000..2c6b7fd
 --- /dev/null
 +++ b/backend/drive/safe_reservation.go
-@@ -0,0 +1,265 @@
+@@ -0,0 +1,279 @@
 +package drive
 +
 +import (
@@ -84,6 +84,7 @@ index 0000000..cc07519
 +	}
 +	return nil
 +}
++
 +func (f *Fs) reservationInfo(ctx context.Context, id string) (*driveapi.File, error) {
 +	v, err := f.getFile(ctx, id, reservationFields)
 +	var ge *googleapi.Error
@@ -92,9 +93,11 @@ index 0000000..cc07519
 +	}
 +	return v, err
 +}
++
 +func emptyReservation(v *driveapi.File, id string) bool {
 +	return v.Id == id && v.AppProperties[reservationProperty] == id && v.Size == 0 && strings.EqualFold(v.Md5Checksum, fmt.Sprintf("%x", md5.Sum(nil)))
 +}
++
 +func (f *Fs) SafeOwnsEmpty(ctx context.Context, id, name, fingerprint string) (bool, error) {
 +	v, err := f.reservationInfo(ctx, id)
 +	if err != nil {
@@ -141,7 +144,7 @@ index 0000000..cc07519
 +// Retire only the reservation from this transaction. A proven conditional metadata
 +// request may trash it. Otherwise park it visibly and preserve every revision. Restore
 +// an edit racing that move, including after a lost response or process restart.
-+func (f *Fs) retireReservation(ctx context.Context, base, id, name, fingerprint string) (bool, error) {
++func (f *Fs) retireReservation(ctx context.Context, base, id, name, fingerprint string, stage *driveapi.File) (bool, error) {
 +	old, err := f.reservationInfo(ctx, base)
 +	if errors.Is(err, fs.ErrorObjectNotFound) {
 +		return false, nil
@@ -177,7 +180,7 @@ index 0000000..cc07519
 +	if fs.Fingerprint(ctx, o, false) != fingerprint {
 +		return false, nil
 +	}
-+	guarded, err := f.metadataRejectsStale(ctx, old)
++	guarded, err := f.metadataRejectsStale(ctx, stage)
 +	if err != nil {
 +		return false, err
 +	}
@@ -187,8 +190,7 @@ index 0000000..cc07519
 +	} else {
 +		update.Name = f.opt.Enc.FromStandardName(path.Base(parked))
 +	}
-+	// An ignored no-op probe can itself refresh the validator. Read the actual object
-+	// again and only proceed if it is still the same empty item with the same fingerprint.
++	// Recheck the original after the probe. A user may have filled or moved it in the meantime.
 +	old, err = f.reservationInfo(ctx, base)
 +	if err != nil {
 +		return false, err
@@ -267,7 +269,7 @@ index 0000000..cc07519
 +	if err != nil {
 +		return nil, false, err
 +	}
-+	retired, err := f.retireReservation(ctx, base, id, name, fingerprint)
++	retired, err := f.retireReservation(ctx, base, id, name, fingerprint, saved)
 +	if err != nil {
 +		return nil, false, err
 +	}
@@ -280,6 +282,18 @@ index 0000000..cc07519
 +	}
 +	if current != nil {
 +		return staged, true, nil
++	}
++	// Some servers that ignore the probe bump the stage revision. Read its current
++	// validator and verify its original location and checksum before promotion.
++	saved, err = f.reservationInfo(ctx, id)
++	if err != nil {
++		return nil, false, err
++	}
++	if err = f.requireCommitLocation(ctx, stage, id, saved); err != nil {
++		return nil, false, err
++	}
++	if !matches(saved) {
++		return nil, false, errors.New("staged data changed")
 +	}
 +	promoted, err := f.reservationMetadata(ctx, id, &driveapi.File{Name: f.opt.Enc.FromStandardName(path.Base(name))}, strongValidator(saved))
 +	if err != nil {
@@ -684,10 +698,18 @@ index 45c141b..116424b 100644
  	}
  	select {
 diff --git a/vfs/vfscache/safe_write_test.go b/vfs/vfscache/safe_write_test.go
-index 8d1fe61..ec9d172 100644
+index 8d1fe61..ffbd66b 100644
 --- a/vfs/vfscache/safe_write_test.go
 +++ b/vfs/vfscache/safe_write_test.go
-@@ -367,3 +367,65 @@ func TestMovedAmbiguousUploadStaysPending(t *testing.T) {
+@@ -3,6 +3,7 @@ package vfscache
+ import (
+ 	"context"
+ 	"errors"
++	"fmt"
+ 	"io"
+ 	"os"
+ 	"path/filepath"
+@@ -367,3 +368,128 @@ func TestMovedAmbiguousUploadStaysPending(t *testing.T) {
  	require.NoError(t, err)
  	require.Equal(t, actual, got)
  }
@@ -752,4 +774,67 @@ index 8d1fe61..ec9d172 100644
 +	require.Zero(t, i.info.Rs.Size())
 +	require.False(t, i.IsDirty())
 +	require.NoError(t, i.Close(nil))
++}
++
++// Separate tests in backend/drive replay the actual HTTP promotion protocol. Here exercise
++// the persisted VFS decision across a lost response and opening the committed placeholder.
++type emptyCommitFixture struct {
++	*replayBackend
++	failOnce bool
++}
++
++func (f *emptyCommitFixture) SafeReserveID(context.Context) (string, error) {
++	f.reservations++
++	return fmt.Sprintf("reserved-%d", f.reservations), nil
++}
++func (f *emptyCommitFixture) SafeOwnsEmpty(ctx context.Context, base, name, fp string) (bool, error) {
++	return f.ids[base] == name, nil
++}
++func (f *emptyCommitFixture) SafePromote(ctx context.Context, base, id, name, stage, fp string, payload fs.Object) (fs.Object, bool, error) {
++	if f.failOnce {
++		f.failOnce = false
++		return nil, false, io.ErrUnexpectedEOF
++	}
++	delete(f.ids, base)
++	obj, err := f.SafeCreate(ctx, id, name, payload)
++	return obj, false, err
++}
++func TestDelayedFirstContentAfterRestart(t *testing.T) {
++	ctx := context.Background()
++	_, c := newSafetyCache(t)
++	f := &emptyCommitFixture{replayBackend: &replayBackend{Fs: c.fremote, ids: map[string]string{}}}
++	c.fremote = f
++	c.opt.SafeWriteback = true
++	c.opt.WriteBack = 1 << 50
++	c.writeback.SetPaused(true)
++	const name = "chapter.cbz"
++	entry := c.Item(name)
++	require.NoError(t, entry.Open(nil))
++	require.NoError(t, entry.Truncate(0))
++	require.NoError(t, entry.Close(nil))
++	require.NoError(t, entry.store(ctx, nil))
++	old, err := f.NewObject(ctx, name)
++	require.NoError(t, err)
++	require.Zero(t, old.Size())
++	// The create-only zero-byte object already exists on the backend.
++	require.NoError(t, entry.Open(old))
++	require.NoError(t, entry.Truncate(0))
++	_, err = entry.WriteAt([]byte("delayed payload"), 0)
++	require.NoError(t, err)
++	require.NoError(t, entry.Close(nil))
++	f.failOnce = true
++	require.ErrorIs(t, entry.store(ctx, nil), io.ErrUnexpectedEOF)
++	reloaded := newItem(c, name)
++	require.True(t, reloaded.info.FillEmpty)
++	require.NoError(t, reloaded.store(ctx, nil))
++	require.False(t, reloaded.IsDirty())
++	final, err := f.NewObject(ctx, name)
++	require.NoError(t, err)
++	in, err := final.Open(ctx)
++	require.NoError(t, err)
++	defer in.Close()
++	data, err := io.ReadAll(in)
++	require.NoError(t, err)
++	require.Equal(t, "delayed payload", string(data))
++	require.Len(t, f.ids, 1)
 +}

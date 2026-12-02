@@ -98,7 +98,7 @@ internal object RemoteDocuments {
         if (!file.openRead().use { it.readBytes().contentEquals(bytes) }) {
             throw IOException("Could not persist the storage connection identity")
         }
-        val parent = Os.open(file.baseFile.parent, OsConstants.O_RDONLY or OsConstants.O_DIRECTORY, 0)
+        val parent = Os.open(file.baseFile.parent, OsConstants.O_RDONLY, 0)
         try {
             Os.fsync(parent)
         } finally {
