@@ -1,0 +1,161 @@
+diff --git a/vfs/vfscache/item.go b/vfs/vfscache/item.go
+--- a/vfs/vfscache/item.go
++++ b/vfs/vfscache/item.go
+@@ -8,6 +8,7 @@
+ 	"io"
+ 	"os"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/rclone/rclone/fs"
+@@ -55,8 +56,9 @@
+ //
+ // The Info field is written to the backing store to store status
+ type Item struct {
+-	writers     int // writable VFS descriptors, including descriptors awaiting first I/O
+-	pins        int // SAF descriptors may be open before the first VFS read
++	uploadRead  atomic.Int64 // bytes consumed by verified payload transfers over this item's lifetime
++	writers     int          // writable VFS descriptors, including descriptors awaiting first I/O
++	pins        int          // SAF descriptors may be open before the first VFS read
+ 	needsReplay bool
+ 	editMu      sync.Mutex // serializes intent, payload, and range acknowledgments
+ 	recoveryErr error      // unknown cache state: keep both files and block modifications
+diff --git a/vfs/vfscache/safe_write.go b/vfs/vfscache/safe_write.go
+--- a/vfs/vfscache/safe_write.go
++++ b/vfs/vfscache/safe_write.go
+@@ -175,6 +175,7 @@
+ 		return nil, err
+ 	}
+ 	defer release()
++	payload = observedUpload{Object: payload, item: item}
+ 	defer func() {
+ 		if resultErr == nil || errors.Is(resultErr, errSavedConflict) || errors.Is(resultErr, context.Canceled) {
+ 			return
+diff --git a/vfs/vfscache/safe_control.go b/vfs/vfscache/safe_control.go
+--- a/vfs/vfscache/safe_control.go
++++ b/vfs/vfscache/safe_control.go
+@@ -150,7 +150,7 @@
+ func (c *Cache) DataRoot() string { return c.root }
+ func (c *Cache) Nudge(name string) {
+ 	for _, item := range c.writeback.Queue() {
+-		if !item.Uploading && (item.Name == name || strings.HasPrefix(item.Name, name+"/")) {
++		if !item.Uploading && item.Tries == 0 && (item.Name == name || strings.HasPrefix(item.Name, name+"/")) {
+ 			_ = c.writeback.SetExpiry(item.ID, time.Now(), 0)
+ 		}
+ 	}
+diff --git a/vfs/vfscache/upload_progress.go b/vfs/vfscache/upload_progress.go
+new file mode 100644
+--- /dev/null
++++ b/vfs/vfscache/upload_progress.go
+@@ -0,0 +1,74 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package vfscache
++
++import (
++	"context"
++	"io"
++	"strings"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/vfs/vfscache/writeback"
++)
++
++// Track bytes taken from this item by the upload itself. A global traffic
++// counter would keep stalled renames waiting while an unrelated file uploads.
++type observedUpload struct {
++	fs.Object
++	item *Item
++}
++
++func (o observedUpload) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
++	in, err := o.Object.Open(ctx, options...)
++	if err != nil {
++		return nil, err
++	}
++	return uploadReader{in, o.item}, nil
++}
++
++type uploadReader struct {
++	io.ReadCloser
++	item *Item
++}
++
++func (r uploadReader) Read(buf []byte) (int, error) {
++	n, err := r.ReadCloser.Read(buf)
++	if n > 0 {
++		r.item.uploadRead.Add(int64(n))
++	}
++	return n, err
++}
++
++// UploadProgress returns zero jobs if any affected dirty file cannot make
++// automatic progress. Preserve normal backoff for a transfer that already failed.
++func (c *Cache) UploadProgress(name string) (bytes int64, jobs int) {
++	queued := make(map[string]writeback.QueueInfo)
++	for _, q := range c.writeback.Queue() {
++		if q.Name == name || strings.HasPrefix(q.Name, name+"/") {
++			queued[q.Name] = q
++		}
++	}
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	for key, item := range c.item {
++		if key != name && !strings.HasPrefix(key, name+"/") {
++			continue
++		}
++		item.mu.Lock()
++		dirty := item.info.Dirty
++		manual := item.writers != 0 || item.info.WriterOpen || item.info.Editing || item.info.Issue != "" || item.recoveryErr != nil
++		item.mu.Unlock()
++		if manual {
++			return 0, 0
++		}
++		if !dirty {
++			continue
++		}
++		q, ok := queued[key]
++		if !ok || (!q.Uploading && q.Tries != 0) {
++			return 0, 0
++		}
++		bytes += item.uploadRead.Load()
++		jobs++
++	}
++	return bytes, jobs
++}
+diff --git a/vfs/file.go b/vfs/file.go
+--- a/vfs/file.go
++++ b/vfs/file.go
+@@ -237,6 +237,18 @@
+ 	// File.mu is unlocked here to call Dir.Path()
+ 	newPath := path.Join(destDir.Path(), newCacheName)
+ 
++	// SAF selects a unique destination. A directory cache can predate a
++	// competing Drive create, so check the service before changing the node.
++	if d.vfs.Opt.SafeWriteback {
++		existing, err := d.Fs().NewObject(ctx, newPath)
++		if existing != nil {
++			return EEXIST
++		}
++		if err != nil && !errors.Is(err, fs.ErrorObjectNotFound) {
++			return err
++		}
++	}
++
+ 	renameCall := func(ctx context.Context) (err error) {
+ 		// chain rename calls if any
+ 		if oldPendingRenameFun != nil {
+@@ -258,7 +270,12 @@
+ 			}
+ 
+ 			// do the move of the remote object
+-			dstOverwritten, _ := d.Fs().NewObject(ctx, newPath)
++			var dstOverwritten fs.Object
++			if !d.vfs.Opt.SafeWriteback {
++				dstOverwritten, _ = d.Fs().NewObject(ctx, newPath)
++			}
++			// For Drive, moving a source ID never needs to delete another
++			// object that happened to appear under the requested name.
+ 			newObject, err = operations.Move(ctx, d.Fs(), dstOverwritten, newPath, o)
+ 			if err != nil {
+ 				fs.Errorf(f.Path(), "File.Rename error: %v", err)

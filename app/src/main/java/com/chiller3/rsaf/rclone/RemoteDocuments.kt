@@ -5,6 +5,7 @@ import android.content.Context
 import android.system.Os
 import android.system.OsConstants
 import android.util.AtomicFile
+import android.util.Log
 import com.chiller3.rsaf.binding.rcbridge.RbError
 import com.chiller3.rsaf.binding.rcbridge.Rcbridge
 import com.chiller3.rsaf.extension.toException
@@ -27,23 +28,40 @@ internal object RemoteDocuments {
 
     private lateinit var file: AtomicFile
     private var saved: Map<String, Binding>? = null
+    private var loaded = false
     private var byId = emptyMap<String, String>()
     private var byName = emptyMap<String, Binding>()
-    private var upToDate = false
+    @Volatile private var upToDate = false
 
-    fun init(context: Context) {
+    fun init(context: Context) = PerformanceController.providerLock.write {
         file = AtomicFile(File(context.noBackupFilesDir, "document-roots.json"))
-        saved = try {
-            val json = file.openRead().use { JSONObject(it.readBytes().toString(Charsets.UTF_8)) }
-            json.keys().asSequence().associateWith { name ->
-                val row = json.getJSONArray(name)
-                Binding(row.getString(0), row.getString(1))
-            }
-        } catch (e: FileNotFoundException) {
-            if (file.baseFile.exists()) throw e
-            null
+        loaded = false
+        upToDate = false
+        retryPublication()
+    }
+
+    private fun readSaved(): Map<String, Binding>? = try {
+        val json = file.openRead().use { JSONObject(it.readBytes().toString(Charsets.UTF_8)) }
+        json.keys().asSequence().associateWith { name ->
+            val row = json.getJSONArray(name)
+            Binding(row.getString(0), row.getString(1))
         }
-        refresh()
+    } catch (e: FileNotFoundException) {
+        if (file.baseFile.exists()) throw e
+        null
+    }
+
+    // Keep Settings, local recovery and unrelated document trees available while a changed
+    // destination waits for safe retirement. A later picker query or recovery job retries.
+    fun retryPublication() {
+        if (upToDate) return
+        PerformanceController.providerLock.write {
+            if (!upToDate) try {
+                refresh()
+            } catch (_: Exception) {
+                Log.w("RemoteDocuments", "Some storage connections are waiting for identity verification")
+            }
+        }
     }
 
     /** Called under the provider write lock, including when an RPC partially saves then throws. */
@@ -59,30 +77,50 @@ internal object RemoteDocuments {
     }
 
     private fun refresh() {
-        // A failed backend read, cache retirement or atomic write must leave old grants unavailable.
         upToDate = false
-        byName = emptyMap()
-        byId = emptyMap()
+        expose(emptyMap())
+        if (!loaded) {
+            saved = readSaved()
+            loaded = true
+        }
         val before = saved
         val after = update(before, RcloneRpc.remoteConfigsRaw)
-        if (before != after) {
-            val retired = before.orEmpty().filter { (name, binding) -> after[name] != binding }.keys
-            if (retired.isNotEmpty()) {
-                val error = RbError()
-                if (!Rcbridge.rbRetireConfigCaches(JSONArray(retired).toString(), error)) {
-                    throw error.toException("retire reconfigured storage")
-                }
-                ImagePrefetch.reset()
+        publish(before, after, ::expose, { retired ->
+            ImagePrefetch.reset()
+            val error = RbError()
+            if (!Rcbridge.rbRetireConfigCaches(JSONArray(retired).toString(), error)) {
+                throw error.toException("retire reconfigured storage")
             }
+        }) {
             val json = JSONObject()
             for ((name, binding) in after) json.put(name, JSONArray().put(binding.id).put(binding.fingerprint))
             persist(json.toString().toByteArray(Charsets.UTF_8))
             saved = after
         }
-        byName = after
-        byId = after.entries.associate { (name, binding) -> binding.id to name }
         upToDate = true
     }
+
+    internal fun publish(
+        before: Map<String, Binding>?, after: Map<String, Binding>,
+        expose: (Map<String, Binding>) -> Unit, retire: (Set<String>) -> Unit, persist: () -> Unit,
+    ) {
+        if (before != after) {
+            val unchanged = before.orEmpty().filter { (name, binding) -> after[name] == binding }
+            expose(unchanged)
+            val retired = before.orEmpty().keys - unchanged.keys
+            if (retired.isNotEmpty()) retire(retired)
+            persist()
+        }
+        expose(after)
+    }
+
+    private fun expose(bindings: Map<String, Binding>) {
+        byName = bindings
+        byId = bindings.entries.associate { (name, binding) -> binding.id to name }
+    }
+
+    /** Call while holding the provider lock, including before initializing a VFS for recovery. */
+    fun isAvailable(name: String): Boolean = name in byName
 
     private fun persist(bytes: ByteArray) {
         val stream = file.startWrite()
@@ -125,15 +163,15 @@ internal object RemoteDocuments {
             for ((key, value) in values.toSortedMap()) fields.put(key).put(value)
             digest(fields.toString())
         }
-        // Wrapping backends accept a named remote followed by ':' or inline options with ','.
-        // Union/combine and on-the-fly backends can embed more than one such reference.
-        val dependencies = options.mapValues { (_, values) ->
-            config.keys.filter { name -> values.values.any { "$name:" in it || "$name," in it } }
-        }
+        val routingKeys = setOf("type", "remote", "upstreams", "remotes")
+        val routes = options.mapValues { (_, values) -> values.filterKeys { it in routingKeys } }
+        val dependencies = JSONObject(Rcbridge.rbConfigDependencies(JSONObject(routes).toString()))
         return config.keys.associateWith { name ->
             val reachable = mutableSetOf<String>()
             fun visit(next: String) {
-                if (reachable.add(next)) dependencies[next]?.forEach(::visit)
+                if (!reachable.add(next)) return
+                val upstreams = dependencies.getJSONArray(next)
+                for (i in 0 until upstreams.length()) visit(upstreams.getString(i))
             }
             visit(name)
             val fields = JSONArray()

@@ -2,6 +2,7 @@
 package rcbridge
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -10,6 +11,30 @@ import (
 	"github.com/rclone/rclone/vfs/vfscache"
 	"github.com/stretchr/testify/require"
 )
+
+func TestRoutingUsesOnlyRealWrapperUpstreams(t *testing.T) {
+	routes := map[string]map[string]string{
+		"Drive": {"type": "drive"}, "GoogleDrive": {"type": "drive"}, "My Drive": {"type": "drive"},
+		"alias":       {"type": "alias", "remote": "GoogleDrive:books/Drive:titles"},
+		"local":       {"type": "alias", "remote": "/local/GoogleDrive:books"},
+		"combined":    {"type": "combine", "upstreams": `"first shelf=My Drive:books" other=alias,remote='Drive:':more`},
+		"inline":      {"type": "alias", "remote": ":crypt,remote='GoogleDrive:books':files"},
+		"legacyUnion": {"type": "union", "remotes": `"My Drive:one" GoogleDrive:two`},
+		"unrelated":   {"type": "drive", "description": "Drive: books", "remote": "Drive:"},
+	}
+	in, err := json.Marshal(routes)
+	require.NoError(t, err)
+	result, err := RbConfigDependencies(string(in))
+	require.NoError(t, err)
+	var dependencies map[string][]string
+	require.NoError(t, json.Unmarshal([]byte(result), &dependencies))
+	require.Equal(t, []string{"GoogleDrive"}, dependencies["alias"])
+	require.Empty(t, dependencies["local"])
+	require.Equal(t, []string{"Drive", "My Drive", "alias"}, dependencies["combined"])
+	require.Equal(t, []string{"GoogleDrive"}, dependencies["inline"])
+	require.Equal(t, []string{"GoogleDrive", "My Drive"}, dependencies["legacyUnion"])
+	require.Empty(t, dependencies["unrelated"])
+}
 
 func TestDestinationChangeRetiresColdBytesAndPreservesPendingBytes(t *testing.T) {
 	root := recoverySandbox(t)

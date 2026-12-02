@@ -18,6 +18,8 @@
 
 ## Resolve an interrupted local write
 
+If you used an alias on an older build, an existing pending item may appear under the underlying remote’s name. Older builds sometimes stored data from both connections together. If RSAF cannot identify which connection owns those bytes, use **Recover local writes → Export copy**, verify the file, and put it in the intended folder. A single direct Drive connection serving two reader subfolders uses one cache owner.
+
 If an app stops while writing a page, RSAF may retain a partial copy on the phone. The page can stay pending even when the upload count is zero. Use the recovery screen when you want to save those bytes elsewhere or give up that one local write.
 
 1. Close the file in the reader. Open **Settings → Performance and cache**, pause transfers, and wait for **Uploading** to reach zero.
@@ -37,6 +39,8 @@ RSAF reads the selected file once to show its checksum and again when you confir
 **Two items share the same name.** Drive can keep two distinct files with the same name in one folder. If the dashboard shows `duplicate-name`, keep the local copy and compare both Drive items from another device. Rename the competing item to a distinct name. Once the intended file has an unambiguous path, choose **Retry failed uploads**.
 
 **A reader created an empty file before it wrote the contents.** RSAF recognizes an untouched empty file it created and can put the finished contents at the requested name. On a Drive connection where RSAF cannot verify conditional metadata updates, it can keep the original empty object under a name beginning with `.rsaf-empty-`. Verify the finished file independently before removing an empty sibling. A competing edit is preserved for review.
+
+The finished file can have a different Drive file ID from the empty one. If you need a link to a chapter or want to share it individually, wait until the upload finishes and share the completed file from Drive. A link, comment or permission attached to the empty file stays with that object. The reader’s Android permission applies to its selected folder and continues to cover the completed file.
 
 When Drive cannot safely update an existing binary in place, RSAF preserves the original and writes the local version to a sibling with `(conflict …)` in its name. The dashboard can continue to show a pending write for the original path. Subsequent edits to that path may be refused while the entry is protected.
 

@@ -115,20 +115,24 @@ object VfsCache {
 
     private fun recoverableRemotes() = JSONArray(Rcbridge.rbPerformanceRecoveryRemotes())
 
-    fun hasRecoverableRemotes(): Boolean {
+    fun hasRecoverableRemotes(): Boolean = PerformanceController.providerLock.read {
         val entries = recoverableRemotes()
-        if (entries.length() == 0) return false
-        val configured = RcloneRpc.remoteNames
-        return (0 until entries.length()).any { entries.getString(it) in configured }
+        (0 until entries.length()).any { RemoteDocuments.isAvailable(entries.getString(it)) }
     }
 
-    fun initDirtyRemotes(includeConflicts: Boolean = false) = PerformanceController.providerLock.read {
-        if (PerformanceController.options.paused) return@read
+    fun initDirtyRemotes(includeConflicts: Boolean = false) {
+        RemoteDocuments.retryPublication()
+        PerformanceController.providerLock.read { initPublishedRemotes(includeConflicts) }
+    }
+
+    private fun initPublishedRemotes(includeConflicts: Boolean) {
+        if (PerformanceController.options.paused) return
         val remotes = if (includeConflicts) JSONArray(Rcbridge.rbPerformanceManualRetryRemotes()) else recoverableRemotes()
-        if (remotes.length() == 0) return@read
+        if (remotes.length() == 0) return
         val configs = RcloneRpc.remoteConfigs
         for (i in 0 until remotes.length()) {
             val remote = remotes.getString(i)
+            if (!RemoteDocuments.isAvailable(remote)) continue
             val config = configs[remote] ?: continue
             try {
                 if (getVfsOptions(config.vfsOptionsOrDefault)["vfs_cache_mode"] == "off") continue

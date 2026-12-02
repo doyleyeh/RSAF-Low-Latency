@@ -5,11 +5,47 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.chiller3.rsaf.rclone.RemoteDocuments
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertThrows
+import java.io.IOException
 import org.junit.Test
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class RemoteDocumentsTest {
+    @Test
+    fun addingAnUnrelatedRemoteDoesNotRotateLibraryGrants() {
+        val library = mapOf(
+            "GoogleDrive" to mapOf("type" to "drive", "description" to "Drive: note"),
+            "Alias" to mapOf("type" to "alias", "remote" to "GoogleDrive:books/Drive:titles"),
+        )
+        val before = RemoteDocuments.update(null, library)
+        val additional = library + ("Drive" to mapOf("type" to "drive"))
+        val after = RemoteDocuments.update(before, additional)
+        for (name in library.keys) assertEquals(before.getValue(name), after.getValue(name))
+        val replaced = additional + ("GoogleDrive" to mapOf("type" to "drive", "root_folder_id" to "new"))
+        assertNotEquals(after.getValue("Alias").id, RemoteDocuments.update(after, replaced).getValue("Alias").id)
+    }
+
+    @Test
+    fun failedRetirementOrPersistenceKeepsOnlyPreviouslyVerifiedConnectionsAvailable() {
+        val reader = RemoteDocuments.Binding("reader", "same")
+        val before = mapOf("Reader" to reader, "Moved" to RemoteDocuments.Binding("old", "first"))
+        val after = mapOf("Reader" to reader, "Moved" to RemoteDocuments.Binding("new", "second"),
+            "Added" to RemoteDocuments.Binding("added", "third"))
+        var available = before
+        for (busy in listOf(true, false)) {
+            assertThrows(IOException::class.java) {
+                RemoteDocuments.publish(before, after, { available = it }, { retired ->
+                    assertEquals(setOf("Moved"), retired)
+                    if (busy) throw IOException("busy")
+                }) { throw IOException("write failed") }
+            }
+            assertEquals(mapOf("Reader" to reader), available)
+        }
+        RemoteDocuments.publish(before, after, { available = it }, {}, {})
+        assertEquals(after, available)
+    }
+
     @Test
     fun upgradeKeepsReaderIdsAndRenewedConsentKeepsTheBinding() {
         val config = mapOf("Drive" to mapOf("type" to "drive", "rsaf_android_account" to "first",

@@ -406,6 +406,9 @@ object RcloneRpc {
             }
 
             val output = RemoteDocuments.change(needsIdle = !isProviderQuestion) {
+                if (isProviderQuestion) require(remote !in remoteNames) {
+                    "The destination connection already exists."
+                }
                 invoke(method, input)
             }
 

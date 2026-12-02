@@ -1161,41 +1161,129 @@ func RbDocMkdir(doc string, perms int, errOut *RbError) bool {
 // heavy use of custom (string) errors. Aside from EEXIST, errors cannot be
 // relied on for making decisions (eg. for TOCTOU avoidance).
 func RbDocRename(sourceDoc string, targetDoc string, errOut *RbError) bool {
+	// Release filesystem reservations between attempts. A slow upload may
+	// continue while it is advancing; stalled jobs must release the SAF call.
+	var last uploadProgress
+	var deadline time.Time
+	var original renameSource
+	for {
+		progress, err := tryRename(sourceDoc, targetDoc, &original)
+		if err == nil {
+			return true
+		}
+		if progress.jobs == 0 {
+			assignError(errOut, err, syscall.EIO)
+			return false
+		}
+		if progress != last {
+			last = progress
+			deadline = time.Now().Add(30 * time.Second)
+		}
+		if time.Now().After(deadline) {
+			assignError(errOut, syscall.EBUSY, syscall.EBUSY)
+			return false
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+type uploadProgress struct {
+	bytes int64
+	jobs  int
+}
+
+type renameSource struct {
+	vfs  *vfs.VFS
+	node vfs.Node
+}
+
+func tryRename(sourceDoc, targetDoc string, original *renameSource) (progress uploadProgress, err error) {
 	namespace.RLock()
 	defer namespace.RUnlock()
 	release, err := reserveDocuments(true, sourceDoc, targetDoc)
 	if err != nil {
-		assignError(errOut, err, syscall.EINVAL)
-		return false
+		return progress, err
 	}
 	defer release()
-	if err := checkMutation(sourceDoc, targetDoc); err != nil {
-		assignError(errOut, err, syscall.EBUSY)
-		return false
-	}
 	sourceVfs, sourcePath, err := getVfsForDoc(sourceDoc)
 	if err != nil {
-		assignError(errOut, err, syscall.EINVAL)
-		return false
+		return progress, err
 	}
 	targetVfs, targetPath, err := getVfsForDoc(targetDoc)
 	if err != nil {
-		assignError(errOut, err, syscall.EINVAL)
-		return false
+		return progress, err
 	}
-
 	if sourceVfs != targetVfs {
-		assignError(errOut, syscall.EINVAL, syscall.EINVAL)
-		return false
+		return progress, syscall.EINVAL
 	}
-
-	err = sourceVfs.Rename(sourcePath, targetPath)
+	if original.vfs != nil && original.vfs != sourceVfs {
+		return progress, syscall.ESTALE
+	}
+	if err := checkMutation(sourceDoc); err != nil {
+		c := sourceVfs.DataCache()
+		if err != syscall.EBUSY || offline.Load() || paused.Load() || c == nil {
+			return progress, err
+		}
+		progress.bytes, progress.jobs = c.UploadProgress(sourcePath)
+		if progress.jobs != 0 && original.node == nil {
+			node, statErr := sourceVfs.Stat(sourcePath)
+			if statErr != nil {
+				return uploadProgress{}, statErr
+			}
+			original.vfs, original.node = sourceVfs, node
+		}
+		// A commit can finish between the busy check and queue snapshot.
+		if progress.jobs != 0 || checkMutation(sourceDoc) != nil {
+			return progress, err
+		}
+	}
+	// Another provider call or a configuration reload may have won the race
+	// after write-back finished. Only rename the originally requested node.
+	node, err := sourceVfs.Stat(sourcePath)
 	if err != nil {
-		assignError(errOut, err, syscall.EIO)
-		return false
+		return progress, err
 	}
-
-	return true
+	if original.node != nil && node != original.node {
+		return progress, syscall.ESTALE
+	}
+	if err := checkMutation(targetDoc); err != nil {
+		return progress, err
+	}
+	// The caller selects another filename on EEXIST. Hold the source and
+	// target reservation throughout this final check and the move.
+	if _, err := targetVfs.Stat(targetPath); err == nil {
+		return progress, syscall.EEXIST
+	} else if err != vfs.ENOENT {
+		return progress, err
+	}
+	var verify func(context.Context, string, string) error
+	var sourceID string
+	if sourceVfs.Opt.SafeWriteback {
+		if checker, ok := sourceVfs.Fs().(interface {
+			SafeCheckName(context.Context, string, string) error
+		}); ok && !node.IsDir() {
+			if id, ok := node.DirEntry().(fs.IDer); ok && id.ID() != "" {
+				verify, sourceID = checker.SafeCheckName, id.ID()
+				if err := verify(context.Background(), sourceID, sourcePath); err != nil {
+					invalidateDocument(sourceDoc)
+					return progress, err
+				}
+			}
+		}
+	}
+	if err := sourceVfs.Rename(sourcePath, targetPath); err != nil {
+		return progress, err
+	}
+	// Drive allows equal names. If a second device creates the target after
+	// our availability check, keep both objects and report the ambiguous result.
+	if verify != nil {
+		if err := verify(context.Background(), sourceID, targetPath); err != nil {
+			invalidateDocument(sourceDoc)
+			invalidateDocument(targetDoc)
+			return progress, err
+		}
+	}
+	return progress, nil
 }
 
 // Delete a document (optionally recursively).

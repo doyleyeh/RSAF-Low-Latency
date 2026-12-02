@@ -590,7 +590,12 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         }
     }
 
-    override fun queryRoots(projection: Array<String>?): Cursor = withParcelableException {
+    override fun queryRoots(projection: Array<String>?): Cursor {
+        RemoteDocuments.retryPublication()
+        return listRoots(projection)
+    }
+
+    private fun listRoots(projection: Array<String>?): Cursor = withParcelableException {
         debugLog("queryRoots(${projection.contentToString()})")
 
         val projection = getRootProjection(projection)
@@ -603,6 +608,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             }
 
             for ((remote, config) in remoteConfigs) {
+                if (!RemoteDocuments.isAvailable(remote)) continue
                 if (config.hardBlockedOrDefault) {
                     debugLog("Skipping blocked remote: $remote")
                     continue
@@ -970,8 +976,8 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
      *
      * If the target already exists, a counter suffix is added to the display name (before the
      * extension, if any) to find a unique name. If a unique name cannot be found, the operation
-     * will fail. The check is done in a way that is subject to TOCTOU issues because the underlying
-     * rclone operation follows the POSIX semantics of overwriting a target that already exists.
+     * will fail. Managed Drive waits for the source upload to finish and checks the
+     * destination again on Drive before moving the file.
      *
      * @param displayName The filename, including the extension (if any)
      * @throws IOException if the target already exists and adding a counter suffix was not
@@ -993,10 +999,9 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         val (baseName, ext) = splitExt(displayName, documentIsDir(documentId))
         val base = Rcbridge.rbPathJoin(parent, baseName)
 
-        return retryUnique(base, ext, ConflictDetection.STAT) { target ->
-            commitDependentOperation("rbDocRename") { error ->
-                Rcbridge.rbDocRename(documentId, target, error)
-            }
+        return retryUnique(base, ext, ConflictDetection.EEXIST) { target ->
+            val error = RbError()
+            if (!Rcbridge.rbDocRename(documentId, target, error)) throw error.toException("rbDocRename")
         }.also {
             notifyChildrenChanged(parent)
             // DocumentsProvider calls revokeDocumentPermission() already.
