@@ -132,9 +132,19 @@ func prepare(root, goExe string) error {
 	if err = os.WriteFile(filepath.Join(staging, stampFile), []byte(stamp), 0600); err != nil {
 		return err
 	}
-	if _, err := os.Stat(target); err == nil {
-		if _, err = os.Stat(filepath.Join(target, stampFile)); err != nil {
-			return errors.New("refusing to replace unmarked directory")
+	if info, err := os.Lstat(target); err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("expected a directory at %s", target)
+		}
+		if _, err = os.Stat(filepath.Join(target, stampFile)); errors.Is(err, fs.ErrNotExist) {
+			// Gradle creates declared output directories before running the task.
+			// Remove only an empty directory; preserve every unmarked user's file.
+			if err := os.Remove(target); err != nil {
+				return fmt.Errorf("refusing to replace unmarked directory: %w", err)
+			}
+			return os.Rename(staging, target)
+		} else if err != nil {
+			return err
 		}
 		old := filepath.Join(staging, "previous-module")
 		if err = os.Rename(target, old); err != nil {
@@ -145,6 +155,8 @@ func prepare(root, goExe string) error {
 			return err
 		}
 		return os.RemoveAll(filepath.Join(target, "previous-module"))
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
 	return os.Rename(staging, target)
 }
