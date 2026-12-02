@@ -5,7 +5,7 @@ RSAF Low-Latency Edition makes cloud storage available in Android's system file 
 
 This fork of [RSAF v4.18](https://github.com/chenxiaolong/RSAF/tree/v4.18) uses rclone v1.76.0 and supports Android 9 and newer. It installs alongside upstream RSAF. The EhViewer instructions cover [stock EhViewer 2.0.2.9](https://github.com/xiaojieonly/Ehviewer_CN_SXJ/releases/tag/2.0.2.9).
 
-[App homepage](https://doyleyeh.github.io/RSAF-Low-Latency/) · [Privacy policy](https://doyleyeh.github.io/RSAF-Low-Latency/privacy.html) · [Terms of service](https://doyleyeh.github.io/RSAF-Low-Latency/terms.html)
+[App homepage](https://doyleyeh.github.io/projects/rsaf-low-latency/) · [Privacy policy](https://doyleyeh.github.io/projects/rsaf-low-latency/privacy/) · [Terms of service](https://doyleyeh.github.io/projects/rsaf-low-latency/terms/)
 
 ## Connect a library
 
