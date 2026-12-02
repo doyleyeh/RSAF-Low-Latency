@@ -203,7 +203,8 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             val (parent, name) = splitPath(documentIdOrName)
             val dot = name.lastIndexOf('.')
 
-            val (baseName, ext) = if (dot < 0 || isDir) {
+            // A leading dot belongs to the basename (for example, .nomedia).
+            val (baseName, ext) = if (dot <= 0 || isDir) {
                 Pair(name, null)
             } else {
                 Pair(name.substring(0, dot), name.substring(dot + 1))

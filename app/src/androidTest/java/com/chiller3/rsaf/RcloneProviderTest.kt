@@ -795,6 +795,53 @@ class RcloneProviderTest {
     }
 
     @Test
+    fun copyDotfileKeepsBothCopiesInTheirSelectedDirectories() {
+        val name = "$remote-copy"
+        configureAlias(name, ":memory:$remote")
+        val resolver = appContext.contentResolver
+        try {
+            val root = docUri(listedRootId(name))
+            val target = DocumentsContract.createDocument(resolver, root, MIME_DIR, "held")!!
+            fun create(parent: Uri, contents: String): Uri {
+                val file = DocumentsContract.createDocument(resolver, parent, MIME_BINARY, ".nomedia")!!
+                resolver.openOutputStream(file, "wt")!!.use { it.write(contents.toByteArray()) }
+                return file
+            }
+            val source = create(root, "new")
+            val existing = create(target, "keep")
+            val copied = DocumentsContract.copyDocument(resolver, source, target)!!
+            assertEquals(target, copied.docParent())
+            assertEquals(".nomedia(1)", copied.docBasename())
+            fun read(file: Uri) = resolver.openInputStream(file)!!.bufferedReader().use { it.readText() }
+            assertEquals("new", read(copied))
+            assertEquals("keep", read(existing))
+            assertEquals("new", read(source))
+        } finally {
+            retryTimeout(10_000) { RcloneRpc.deleteRemote(name) }
+        }
+    }
+
+    @Test
+    fun moveDotfileStaysInsideDestination() {
+        File(rootDir, ".nomedia").writeText("page")
+        File(rootDir, ".settings").writeText("new")
+        val held = File(rootDir, "held").apply { assertTrue(mkdir()) }
+        File(held, ".settings").writeText("keep")
+        val target = docUriFromRoot("held")
+        for ((name, expected) in listOf(".nomedia" to ".nomedia", ".settings" to ".settings(1)")) {
+            val moved = DocumentsContract.moveDocument(
+                appContext.contentResolver, docUriFromRoot(name), rootDocUri, target,
+            )!!
+            assertEquals(target, moved.docParent())
+            assertEquals(expected, moved.docBasename())
+            assertFalse(File(rootDir, name).exists())
+        }
+        assertEquals("page", File(held, ".nomedia").readText())
+        assertEquals("new", File(held, ".settings(1)").readText())
+        assertEquals("keep", File(held, ".settings").readText())
+    }
+
+    @Test
     fun moveDocument() {
         val file = File(rootDir, "file.txt").apply {
             writeText("helloworld")
