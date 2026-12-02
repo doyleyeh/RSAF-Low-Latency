@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rclone/rclone/backend/overview"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/cache"
 	"github.com/rclone/rclone/fs/config"
@@ -24,7 +25,10 @@ func storageTestConfig(t *testing.T) {
 	recoverySandbox(t)
 	oldPath, oldData := config.GetConfigPath(), config.Data()
 	configfile.Install()
-	require.NoError(t, config.SetConfigPath(filepath.Join(t.TempDir(), "rclone.conf")))
+	conf := filepath.Join(t.TempDir(), "rclone.conf")
+	require.NoError(t, os.WriteFile(conf, nil, 0600))
+	require.NoError(t, config.SetConfigPath(conf))
+	require.NoError(t, config.Data().Load())
 	t.Cleanup(func() {
 		for remote, v := range vfsInstances {
 			v.Shutdown()
@@ -88,6 +92,8 @@ func TestAliasCleanerCannotRemovePendingDirectWrite(t *testing.T) {
 	store.SetValue("BookAlias", rsafVfsPrefix+"vfs_cache_mode", "full")
 	store.SetValue("BookAlias", rsafVfsPrefix+"vfs_cache_max_age", "50ms")
 	store.SetValue("BookAlias", rsafVfsPrefix+"vfs_cache_poll_interval", "10ms")
+	store.SetValue("BookAlias", rsafVfsPrefix+"vfs_handle_caching", "0s")
+	require.NoError(t, store.Save())
 	alias, err := getVfs("BookAlias:")
 	require.NoError(t, err)
 	aliasFile := filepath.Join(alias.DataCache().DataRoot(), "page")
@@ -124,7 +130,7 @@ var slowCopy *slowCopyBackend
 func TestCopyDoesNotBlockUnrelatedDirectory(t *testing.T) {
 	storageTestConfig(t)
 	registerSlowCopy.Do(func() {
-		fs.Register(&fs.RegInfo{Name: "rsafcopytest", Description: "copy concurrency fixture",
+		fs.Register(&fs.RegInfo{Name: "rsafcopytest", Description: "copy concurrency fixture", Overview: &overview.BackendConfig{},
 			NewFs: func(ctx context.Context, name, root string, _ configmap.Mapper) (fs.Fs, error) {
 				if root == "source" {
 					slowCopy.once.Do(func() { close(slowCopy.started) })
@@ -140,6 +146,7 @@ func TestCopyDoesNotBlockUnrelatedDirectory(t *testing.T) {
 	defer resume()
 	store := config.Data()
 	store.SetValue("CopyFixture", "type", "rsafcopytest")
+	require.NoError(t, store.Save())
 	for _, folder := range []string{"source", "other"} {
 		require.NoError(t, os.Mkdir(filepath.Join(fixture.dir, folder), 0700))
 		require.NoError(t, os.WriteFile(filepath.Join(fixture.dir, folder, "page"), []byte(folder), 0600))
@@ -149,6 +156,8 @@ func TestCopyDoesNotBlockUnrelatedDirectory(t *testing.T) {
 	go func() { done <- RbDocCopyOrMove("CopyFixture:source", "CopyFixture:copied", true, &copyErr) }()
 	select {
 	case <-fixture.started:
+	case <-done:
+		t.Fatalf("copy returned before reaching the source: %v", copyErr)
 	case <-time.After(5 * time.Second):
 		t.Fatal("copy did not start")
 	}
@@ -160,8 +169,28 @@ func TestCopyDoesNotBlockUnrelatedDirectory(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("unrelated directory blocked by copy")
 	}
+	// The source remains reserved for the entire operation. Observe the
+	// queued lookup before release, then verify that it is woken at completion.
+	source := make(chan *RbDirEntry, 1)
+	go func() { source <- RbDocStat("CopyFixture:source/page", nil) }()
+	require.Eventually(t, func() bool {
+		documentOps.Lock()
+		defer documentOps.Unlock()
+		return len(documentOps.queue) == 2
+	}, 3*time.Second, time.Millisecond)
+	select {
+	case <-source:
+		t.Fatal("overlapping lookup returned while the copy was still running")
+	default:
+	}
 	resume()
 	require.True(t, <-done, "%v", copyErr)
+	select {
+	case entry := <-source:
+		require.NotNil(t, entry)
+	case <-time.After(3 * time.Second):
+		t.Fatal("source remained reserved after the copy finished")
+	}
 	b, err := os.ReadFile(filepath.Join(fixture.dir, "copied", "page"))
 	require.NoError(t, err)
 	require.Equal(t, "source", string(b))

@@ -1,0 +1,755 @@
+diff --git a/backend/drive/drive.go b/backend/drive/drive.go
+index 30c5e5b..675a2a5 100644
+--- a/backend/drive/drive.go
++++ b/backend/drive/drive.go
+@@ -1023,6 +1023,10 @@ func (f *Fs) getRootID(ctx context.Context) (string, error) {
+ //
+ // Search params: https://developers.google.com/drive/search-parameters
+ func (f *Fs) list(ctx context.Context, dirIDs []string, title string, directoriesOnly, filesOnly, trashedOnly, includeAll bool, fn listFn) (found bool, err error) {
++	return f.listChecked(ctx, dirIDs, title, directoriesOnly, filesOnly, trashedOnly, includeAll, false, fn)
++}
++
++func (f *Fs) listChecked(ctx context.Context, dirIDs []string, title string, directoriesOnly, filesOnly, trashedOnly, includeAll, strict bool, fn listFn) (found bool, err error) {
+ 	var query []string
+ 	if !includeAll {
+ 		q := "trashed=" + strconv.FormatBool(trashedOnly)
+@@ -1152,6 +1156,9 @@ OUTER:
+ 			return false, fmt.Errorf("couldn't list directory: %w", err)
+ 		}
+ 		if files.IncompleteSearch {
++			if strict {
++				return false, errors.New("Drive returned an incomplete directory search")
++			}
+ 			fs.Errorf(f, "search result INCOMPLETE")
+ 		}
+ 		for _, item := range files.Files {
+diff --git a/backend/drive/safe_reservation.go b/backend/drive/safe_reservation.go
+new file mode 100644
+index 0000000..cc07519
+--- /dev/null
++++ b/backend/drive/safe_reservation.go
+@@ -0,0 +1,265 @@
++package drive
++
++import (
++	"context"
++	"crypto/md5"
++	"errors"
++	"fmt"
++	"net/http"
++	"path"
++	"strings"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fs/hash"
++	driveapi "google.golang.org/api/drive/v3"
++	"google.golang.org/api/googleapi"
++)
++
++const reservationFields = partialFields + ",appProperties"
++const reservationProperty = "rsafEmptyReservation"
++const promotionProperty = "rsafFillID"
++
++type ambiguousName struct{}
++
++func (ambiguousName) Error() string {
++	return "Drive filename is ambiguous; resolve the competing name and retry"
++}
++func (ambiguousName) SafetyIssue() string { return "duplicate-name" }
++
++// Drive allows duplicate titles. Include every page and fail closed on incomplete results.
++func (f *Fs) SafeCheckName(ctx context.Context, id, name string) error {
++	leaf, parent, err := f.dirCache.FindPath(ctx, name, false)
++	if err != nil {
++		return err
++	}
++	count := 0
++	same := false
++	_, err = f.listChecked(ctx, []string{actualID(parent)}, leaf, false, false, f.opt.TrashedOnly, false, true, func(e *driveapi.File) bool {
++		if e.Name != leaf {
++			_, exported, _, _ := f.findExportFormat(ctx, e)
++			if exported != leaf {
++				return false
++			}
++		}
++		count++
++		same = e.Id == id
++		return count > 1
++	})
++	if err != nil {
++		return err
++	}
++	if count != 1 || !same {
++		return ambiguousName{}
++	}
++	return nil
++}
++func (f *Fs) reservationInfo(ctx context.Context, id string) (*driveapi.File, error) {
++	v, err := f.getFile(ctx, id, reservationFields)
++	var ge *googleapi.Error
++	if errors.As(err, &ge) && ge.Code == http.StatusNotFound {
++		return nil, fs.ErrorObjectNotFound
++	}
++	return v, err
++}
++func emptyReservation(v *driveapi.File, id string) bool {
++	return v.Id == id && v.AppProperties[reservationProperty] == id && v.Size == 0 && strings.EqualFold(v.Md5Checksum, fmt.Sprintf("%x", md5.Sum(nil)))
++}
++func (f *Fs) SafeOwnsEmpty(ctx context.Context, id, name, fingerprint string) (bool, error) {
++	v, err := f.reservationInfo(ctx, id)
++	if err != nil {
++		return false, err
++	}
++	if !emptyReservation(v, id) || fingerprint == "" {
++		return false, nil
++	}
++	if err = f.requireCommitLocation(ctx, name, id, v); err != nil {
++		return false, err
++	}
++	o, err := f.newObjectWithInfo(ctx, name, v)
++	if err != nil {
++		return false, err
++	}
++	return fs.Fingerprint(ctx, o, false) == fingerprint, nil
++}
++
++// Metadata-only requests never write file contents. Replay is always based on location by ID.
++func (f *Fs) reservationMetadata(ctx context.Context, id string, update *driveapi.File, etag string) (*driveapi.File, error) {
++	call := f.svc.Files.Update(id, update).Fields(reservationFields).SupportsAllDrives(true).Context(ctx)
++	if etag != "" {
++		call.Header().Set("If-Match", etag)
++	}
++	return call.Do()
++}
++
++// An empty PATCH tests precondition enforcement without changing user-visible contents or location.
++func (f *Fs) metadataRejectsStale(ctx context.Context, v *driveapi.File) (bool, error) {
++	if strongValidator(v) == "" {
++		return false, nil
++	}
++	_, err := f.reservationMetadata(ctx, v.Id, &driveapi.File{}, `"rsaf-deliberately-stale-validator"`)
++	if err == nil {
++		return false, nil
++	}
++	var ge *googleapi.Error
++	if errors.As(err, &ge) && ge.Code == http.StatusPreconditionFailed {
++		return true, nil
++	}
++	return false, err
++}
++
++// Retire only the reservation from this transaction. A proven conditional metadata
++// request may trash it. Otherwise park it visibly and preserve every revision. Restore
++// an edit racing that move, including after a lost response or process restart.
++func (f *Fs) retireReservation(ctx context.Context, base, id, name, fingerprint string) (bool, error) {
++	old, err := f.reservationInfo(ctx, base)
++	if errors.Is(err, fs.ErrorObjectNotFound) {
++		return false, nil
++	}
++	if err != nil {
++		return false, err
++	}
++	if old.AppProperties[reservationProperty] != base {
++		return false, nil
++	}
++	parked := path.Join(path.Dir(name), ".rsaf-empty-"+base)
++	ours := old.AppProperties[promotionProperty] == id
++	if old.Trashed {
++		return ours && emptyReservation(old, base), nil
++	}
++	if f.requireCommitLocation(ctx, parked, base, old) == nil && ours {
++		if emptyReservation(old, base) {
++			return true, nil
++		}
++		_, err = f.reservationMetadata(ctx, base, &driveapi.File{Name: f.opt.Enc.FromStandardName(path.Base(name))}, strongValidator(old))
++		return false, err
++	}
++	if !emptyReservation(old, base) || f.requireCommitLocation(ctx, name, base, old) != nil {
++		return false, nil
++	}
++	if err = f.SafeCheckName(ctx, base, name); err != nil {
++		return false, err
++	}
++	o, err := f.newObjectWithInfo(ctx, name, old)
++	if err != nil {
++		return false, err
++	}
++	if fs.Fingerprint(ctx, o, false) != fingerprint {
++		return false, nil
++	}
++	guarded, err := f.metadataRejectsStale(ctx, old)
++	if err != nil {
++		return false, err
++	}
++	update := &driveapi.File{AppProperties: map[string]string{promotionProperty: id}}
++	if guarded {
++		update.Trashed = true
++	} else {
++		update.Name = f.opt.Enc.FromStandardName(path.Base(parked))
++	}
++	// An ignored no-op probe can itself refresh the validator. Read the actual object
++	// again and only proceed if it is still the same empty item with the same fingerprint.
++	old, err = f.reservationInfo(ctx, base)
++	if err != nil {
++		return false, err
++	}
++	if !emptyReservation(old, base) || f.requireCommitLocation(ctx, name, base, old) != nil {
++		return false, nil
++	}
++	o, err = f.newObjectWithInfo(ctx, name, old)
++	if err != nil {
++		return false, err
++	}
++	if fs.Fingerprint(ctx, o, false) != fingerprint {
++		return false, nil
++	}
++	if guarded && strongValidator(old) == "" {
++		return false, errors.New("lost Drive metadata precondition")
++	}
++	retired, err := f.reservationMetadata(ctx, base, update, strongValidator(old))
++	if err != nil {
++		return false, err
++	}
++	if retired.AppProperties[promotionProperty] != id {
++		return false, errors.New("uncertain reservation retirement")
++	}
++	if guarded {
++		if !retired.Trashed || !emptyReservation(retired, base) {
++			return false, errors.New("conditional reservation retirement changed")
++		}
++		return true, nil
++	}
++	if err = f.requireCommitLocation(ctx, parked, base, retired); err != nil {
++		return false, err
++	}
++	if emptyReservation(retired, base) {
++		return true, nil
++	}
++	// The metadata-only rename preserved a concurrently written payload. Move it back
++	// to the original visible name; the new user bytes are safe in their conflict sibling.
++	_, err = f.reservationMetadata(ctx, base, &driveapi.File{Name: f.opt.Enc.FromStandardName(path.Base(name))}, strongValidator(retired))
++	return false, err
++}
++
++func (f *Fs) SafePromote(ctx context.Context, base, id, name, stage, fingerprint string, payload fs.Object) (fs.Object, bool, error) {
++	sum, err := payload.Hash(ctx, hash.MD5)
++	if err != nil {
++		return nil, false, err
++	}
++	saved, err := f.reservationInfo(ctx, id)
++	if errors.Is(err, fs.ErrorObjectNotFound) {
++		if _, err = f.SafeCreate(ctx, id, stage, payload); err != nil {
++			return nil, false, err
++		}
++		saved, err = f.reservationInfo(ctx, id)
++	}
++	if err != nil {
++		return nil, false, err
++	}
++	matches := func(o *driveapi.File) bool {
++		return sum != "" && o.Size == payload.Size() && strings.EqualFold(o.Md5Checksum, sum)
++	}
++	if !matches(saved) {
++		return nil, false, errors.New("staged data changed")
++	}
++	// A promotion whose response was lost may already be complete.
++	if f.requireCommitLocation(ctx, name, id, saved) == nil {
++		o, err := f.newObjectWithInfo(ctx, name, saved)
++		return o, false, err
++	}
++	if err = f.requireCommitLocation(ctx, stage, id, saved); err != nil {
++		return nil, false, err
++	}
++	if err = f.SafeCheckName(ctx, id, stage); err != nil {
++		return nil, false, err
++	}
++	staged, err := f.newObjectWithInfo(ctx, stage, saved)
++	if err != nil {
++		return nil, false, err
++	}
++	retired, err := f.retireReservation(ctx, base, id, name, fingerprint)
++	if err != nil {
++		return nil, false, err
++	}
++	if !retired {
++		return staged, true, nil
++	}
++	current, err := f.NewObject(ctx, name)
++	if err != nil && !errors.Is(err, fs.ErrorObjectNotFound) {
++		return nil, false, err
++	}
++	if current != nil {
++		return staged, true, nil
++	}
++	promoted, err := f.reservationMetadata(ctx, id, &driveapi.File{Name: f.opt.Enc.FromStandardName(path.Base(name))}, strongValidator(saved))
++	if err != nil {
++		return nil, false, err
++	}
++	if err = f.requireCommitLocation(ctx, name, id, promoted); err != nil {
++		return nil, false, err
++	}
++	if !matches(promoted) {
++		return nil, false, errors.New("promoted data changed")
++	}
++	o, err := f.newObjectWithInfo(ctx, name, promoted)
++	return o, false, err
++}
+diff --git a/backend/drive/safe_reservation_test.go b/backend/drive/safe_reservation_test.go
+new file mode 100644
+index 0000000..bf268f7
+--- /dev/null
++++ b/backend/drive/safe_reservation_test.go
+@@ -0,0 +1,168 @@
++package drive
++
++import (
++	"context"
++	"crypto/md5"
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"path"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fstest/mockobject"
++	"github.com/rclone/rclone/lib/dircache"
++	"github.com/stretchr/testify/require"
++	driveapi "google.golang.org/api/drive/v3"
++)
++
++func TestPromoteEmptyDriveReservation(t *testing.T) {
++	for _, tc := range []struct {
++		name                     string
++		guarded, racing, loseAck bool
++	}{
++		{"conditional metadata", true, false, false}, {"metadata without conditions", false, false, false},
++		{"concurrent edit during rename", false, true, false}, {"lost promotion response", true, false, true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			const base = "empty-id"
++			const id = "staging-id"
++			const name = "page.jpg"
++			const stage = "page (conflict 123).jpg"
++			const body = "complete page"
++			newFile := func(id, title, content string) *driveapi.File {
++				return &driveapi.File{Id: id, Name: title, Parents: []string{"books"}, ModifiedTime: "2024-01-01T00:00:00.000Z", MimeType: "application/octet-stream", Size: int64(len(content)), Md5Checksum: fmt.Sprintf("%x", md5.Sum([]byte(content))), AppProperties: map[string]string{}}
++			}
++			files := map[string]*driveapi.File{base: newFile(base, name, ""), id: newFile(id, stage, body)}
++			files[base].AppProperties[reservationProperty] = base
++			rev := map[string]int{base: 1, id: 1}
++			lost := false
++			raced := false
++			f := newPermissionTestFs(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				w.Header().Set("Content-Type", "application/json")
++				key := path.Base(r.URL.Path)
++				if key == "files" {
++					var out driveapi.FileList
++					for _, v := range files {
++						if !v.Trashed && strings.Contains(r.URL.Query().Get("q"), "name='"+v.Name+"'") {
++							out.Files = append(out.Files, v)
++						}
++					}
++					_ = json.NewEncoder(w).Encode(out)
++					return
++				}
++				v := files[key]
++				if v == nil {
++					http.NotFound(w, r)
++					return
++				}
++				etag := func() string { return fmt.Sprintf(`"%d"`, rev[key]) }
++				if r.Method == http.MethodPatch {
++					var change driveapi.File
++					if err := json.NewDecoder(r.Body).Decode(&change); err != nil {
++						http.Error(w, "bad metadata", 400)
++						return
++					}
++					if tc.racing && !raced && key == base && change.Name != "" {
++						raced = true
++						v.Size = 5
++						v.Md5Checksum = fmt.Sprintf("%x", md5.Sum([]byte("other")))
++						rev[key]++
++					}
++					if match := r.Header.Get("If-Match"); tc.guarded && match != "" && match != etag() {
++						w.WriteHeader(http.StatusPreconditionFailed)
++						_, _ = w.Write([]byte(`{"error":{"code":412,"message":"precondition failed"}}`))
++						return
++					}
++					if change.Name != "" {
++						v.Name = change.Name
++					}
++					if change.Trashed {
++						v.Trashed = true
++					}
++					for k, value := range change.AppProperties {
++						v.AppProperties[k] = value
++					}
++					rev[key]++
++					if tc.loseAck && !lost && key == id && change.Name == name {
++						lost = true
++						http.Error(w, "response lost", http.StatusServiceUnavailable)
++						return
++					}
++				}
++				w.Header().Set("ETag", etag())
++				_ = json.NewEncoder(w).Encode(v)
++			}))
++			f.dirResourceKeys = new(sync.Map)
++			f.rootFolderID = "books"
++			f.dirCache = dircache.New("", "books", f)
++			f.features = &fs.Features{}
++			f.opt.SkipGdocs = true
++			ctx := context.Background()
++			old, err := f.newObjectWithInfo(ctx, name, files[base])
++			require.NoError(t, err)
++			fingerprint := fs.Fingerprint(ctx, old, false)
++			owned, err := f.SafeOwnsEmpty(ctx, base, name, fingerprint)
++			require.NoError(t, err)
++			require.True(t, owned)
++			payload := mockobject.New(name).WithContent([]byte(body), mockobject.SeekModeNone)
++			result, conflict, err := f.SafePromote(ctx, base, id, name, stage, fingerprint, payload)
++			if tc.loseAck {
++				require.Error(t, err)
++				result, conflict, err = f.SafePromote(ctx, base, id, name, stage, fingerprint, payload)
++			}
++			require.NoError(t, err)
++			require.Equal(t, tc.racing, conflict)
++			require.EqualValues(t, len(body), result.Size())
++			if tc.racing {
++				require.Equal(t, name, files[base].Name)
++				require.EqualValues(t, 5, files[base].Size)
++				require.Equal(t, stage, files[id].Name)
++			} else {
++				require.Equal(t, name, files[id].Name)
++				require.NoError(t, f.SafeCheckName(ctx, id, name))
++				require.Equal(t, tc.guarded, files[base].Trashed)
++				if !tc.guarded {
++					require.Equal(t, ".rsaf-empty-"+base, files[base].Name)
++				}
++			}
++		})
++	}
++}
++func TestDriveNameCheckRejectsDuplicateAndIncompleteSearch(t *testing.T) {
++	for _, tc := range []struct {
++		name       string
++		ids        []string
++		incomplete bool
++		ok         bool
++	}{
++		{"sole ID", []string{"a"}, false, true}, {"duplicate after own entry", []string{"a", "b"}, false, false},
++		{"other ID", []string{"b"}, false, false}, {"incomplete search", []string{"a"}, true, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			f := newPermissionTestFs(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				w.Header().Set("Content-Type", "application/json")
++				result := driveapi.FileList{IncompleteSearch: tc.incomplete}
++				for _, id := range tc.ids {
++					result.Files = append(result.Files, &driveapi.File{Id: id, Name: "page.jpg", MimeType: "image/jpeg", Parents: []string{"books"}})
++				}
++				_ = json.NewEncoder(w).Encode(result)
++			}))
++			f.dirResourceKeys = new(sync.Map)
++			f.rootFolderID = "books"
++			f.dirCache = dircache.New("", "books", f)
++			f.opt.SkipGdocs = true
++			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++			defer cancel()
++			err := f.SafeCheckName(ctx, "a", "page.jpg")
++			if tc.ok {
++				require.NoError(t, err)
++			} else {
++				require.Error(t, err)
++			}
++		})
++	}
++}
+diff --git a/backend/drive/safe_write.go b/backend/drive/safe_write.go
+index 50aae83..3ed2c87 100644
+--- a/backend/drive/safe_write.go
++++ b/backend/drive/safe_write.go
+@@ -51,6 +51,12 @@ func (f *Fs) SafeCreate(ctx context.Context, id, name string, payload fs.Object)
+ 		return nil, err
+ 	}
+ 	meta.Id, meta.MimeType = id, fs.MimeTypeFromName(name)
++	if payload.Size() == 0 {
++		if meta.AppProperties == nil {
++			meta.AppProperties = make(map[string]string)
++		}
++		meta.AppProperties[reservationProperty] = id
++	}
+ 	in, err := payload.Open(ctx)
+ 	if err != nil {
+ 		return nil, err
+diff --git a/vfs/vfscache/item.go b/vfs/vfscache/item.go
+index dcc7430..e9ac66e 100644
+--- a/vfs/vfscache/item.go
++++ b/vfs/vfscache/item.go
+@@ -80,6 +80,7 @@ type Item struct {
+ 
+ // Info is persisted to backing store
+ type Info struct {
++	FillEmpty   bool          `json:",omitempty"`
+ 	WriterOpen  bool          `json:",omitempty"`
+ 	BaseID      string        `json:",omitempty"`
+ 	CommitID    string        `json:",omitempty"`
+@@ -462,6 +463,7 @@ func (item *Item) _dirty() {
+ 		item.mu.Lock()
+ 	}
+ 	if !item.info.Dirty {
++		item.info.BaseID = ""
+ 		if item.o != nil {
+ 			if id, ok := item.o.(fs.IDer); ok {
+ 				item.info.BaseID = id.ID()
+@@ -469,6 +471,7 @@ func (item *Item) _dirty() {
+ 		}
+ 		item.info.CommitID = ""
+ 		item.info.Conflict = false
++		item.info.FillEmpty = false
+ 		item.info.Issue = ""
+ 		item.info.Dirty = true
+ 		err := item._save()
+@@ -1539,7 +1542,7 @@ func (item *Item) WriteAt(b []byte, off int64) (n int, err error) {
+ 		item.mu.Unlock()
+ 		return 0, err
+ 	}
+-	if err := item.reserveForWrite(off, len(b)); err != nil {
++	if err := item.reserveForWrite(off, int64(len(b))); err != nil {
+ 		item.recoveryErr = err
+ 		item.mu.Unlock()
+ 		return 0, err
+@@ -1630,6 +1633,9 @@ func (item *Item) WriteAtNoOverwrite(b []byte, off int64) (n int, skipped int, e
+ 		} else {
+ 			// if range not present then we want to write it
+ 			// fs.Debugf(item.name, "write chunk offset=%d size=%d", off, size)
++			if err = item.reserveForWrite(off, int64(size)); err != nil {
++				break
++			}
+ 			nn, err = item.fd.WriteAt(b[:size], off)
+ 			if err == nil && nn != size {
+ 				err = fmt.Errorf("downloader: short write: tried to write %d but only %d written", size, nn)
+diff --git a/vfs/vfscache/safe_write.go b/vfs/vfscache/safe_write.go
+index 45c141b..116424b 100644
+--- a/vfs/vfscache/safe_write.go
++++ b/vfs/vfscache/safe_write.go
+@@ -98,6 +98,9 @@ func (item *Item) beginSafeEdit(preserveBase bool) error {
+ 		if size < 0 {
+ 			return errors.New("unverifiable base size")
+ 		}
++		if err := item.reserveForWrite(0, size); err != nil {
++			return err
++		}
+ 		if err := item._ensure(0, size); err != nil {
+ 			return err
+ 		}
+@@ -147,6 +150,9 @@ func (item *Item) finishSafeEdit() error {
+ 
+ type safeBackend interface {
+ 	SafeReserveID(context.Context) (string, error)
++	SafeCheckName(ctx context.Context, id, name string) error
++	SafeOwnsEmpty(ctx context.Context, id, name, fingerprint string) (bool, error)
++	SafePromote(ctx context.Context, base, id, name, stage, fingerprint string, payload fs.Object) (fs.Object, bool, error)
+ 	SafeByID(context.Context, string, string) (fs.Object, error)
+ 	SafeCreate(context.Context, string, string, fs.Object) (fs.Object, error)
+ 	SafeReplace(context.Context, string, string, fs.Object, string) (fs.Object, bool, error)
+@@ -236,7 +242,7 @@ func (item *Item) safeCommit(ctx context.Context, payload fs.Object) (result fs.
+ 		return nil, errors.New("verified write-back unavailable for backend")
+ 	}
+ 	item.mu.Lock()
+-	base, id, name, fingerprint, conflict, issue := item.info.BaseID, item.info.CommitID, item.name, item.info.Fingerprint, item.info.Conflict, item.info.Issue
++	base, id, name, fingerprint, conflict, issue, fillEmpty := item.info.BaseID, item.info.CommitID, item.name, item.info.Fingerprint, item.info.Conflict, item.info.Issue, item.info.FillEmpty
+ 	item.mu.Unlock()
+ 	sum, err := payload.Hash(ctx, hash.MD5)
+ 	if err != nil {
+@@ -266,6 +272,9 @@ func (item *Item) safeCommit(ctx context.Context, payload fs.Object) (result fs.
+ 		if err != nil {
+ 			return nil, err
+ 		}
++		if err := backend.SafeCheckName(ctx, currentID.ID(), name); err != nil {
++			return nil, err
++		}
+ 		if !verify(fresh) {
+ 			return nil, errSavedConflict
+ 		}
+@@ -277,15 +286,28 @@ func (item *Item) safeCommit(ctx context.Context, payload fs.Object) (result fs.
+ 			return nil, err
+ 		}
+ 		if current != nil && verify(current) {
++			identity, ok := current.(fs.IDer)
++			if !ok || identity.ID() == "" {
++				return nil, errors.New("cannot verify canonical object identity")
++			}
++			if err := backend.SafeCheckName(ctx, identity.ID(), name); err != nil {
++				return nil, err
++			}
+ 			return current, nil
+ 		}
+ 		if base != "" && current != nil {
+ 			if currentID, ok := current.(fs.IDer); ok && currentID.ID() == base {
++				if err := backend.SafeCheckName(ctx, base, name); err != nil {
++					return nil, err
++				}
+ 				updated, supported, err := backend.SafeReplace(ctx, base, name, payload, fingerprint)
+ 				if err != nil {
+ 					return nil, err
+ 				}
+ 				if supported {
++					if err := backend.SafeCheckName(ctx, base, name); err != nil {
++						return nil, err
++					}
+ 					if !verify(updated) {
+ 						return nil, errors.New("remote checksum differs after update")
+ 					}
+@@ -294,12 +316,21 @@ func (item *Item) safeCommit(ctx context.Context, payload fs.Object) (result fs.
+ 			}
+ 		}
+ 		conflict = current != nil || base != "" || fingerprint != ""
++		// Only our own untouched empty document qualifies for staged first-content promotion.
++		if base != "" && current != nil && current.Size() == 0 && payload.Size() > 0 {
++			if obj, ok := current.(fs.IDer); ok && obj.ID() == base {
++				fillEmpty, err = backend.SafeOwnsEmpty(ctx, base, name, fingerprint)
++				if err != nil {
++					return nil, err
++				}
++			}
++		}
+ 		id, err = backend.SafeReserveID(ctx)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+ 		item.mu.Lock()
+-		item.info.CommitID, item.info.Conflict = id, conflict
++		item.info.CommitID, item.info.Conflict, item.info.FillEmpty = id, conflict, fillEmpty
+ 		err = item._save()
+ 		item.mu.Unlock()
+ 		if err != nil {
+@@ -310,9 +341,17 @@ func (item *Item) safeCommit(ctx context.Context, payload fs.Object) (result fs.
+ 	if conflict {
+ 		target = conflictName(name, id)
+ 	}
+-	remote, err := backend.SafeByID(ctx, id, target)
+-	if errors.Is(err, fs.ErrorObjectNotFound) {
+-		remote, err = backend.SafeCreate(ctx, id, target, payload)
++	var remote fs.Object
++	if fillEmpty {
++		remote, conflict, err = backend.SafePromote(ctx, base, id, name, target, fingerprint, payload)
++		if !conflict {
++			target = name
++		}
++	} else {
++		remote, err = backend.SafeByID(ctx, id, target)
++		if errors.Is(err, fs.ErrorObjectNotFound) {
++			remote, err = backend.SafeCreate(ctx, id, target, payload)
++		}
+ 	}
+ 	if err != nil {
+ 		return nil, err
+@@ -320,6 +359,9 @@ func (item *Item) safeCommit(ctx context.Context, payload fs.Object) (result fs.
+ 	if !verify(remote) {
+ 		return nil, fmt.Errorf("unable to verify Drive commit")
+ 	}
++	if err := backend.SafeCheckName(ctx, id, target); err != nil {
++		return nil, err
++	}
+ 	if conflict {
+ 		item.mu.Lock()
+ 		RecordActivity("conflict-copy")
+@@ -335,9 +377,13 @@ func (item *Item) safeCommit(ctx context.Context, payload fs.Object) (result fs.
+ }
+ 
+ // Keep the user's device reserve available for other apps and for write-back metadata.
+-func (item *Item) reserveForWrite(off int64, n int) error {
++func (item *Item) reserveForWrite(off, n int64) error {
+ 	reserve := item.c.opt.CacheMinFreeSpace
+-	if !item.c.opt.SafeWriteback || reserve <= 0 || n == 0 || item.info.Rs.Present(ranges.Range{Pos: off, Size: int64(n)}) {
++	if !item.c.opt.SafeWriteback || reserve <= 0 || n == 0 {
++		return nil
++	}
++	missing := n - item.info.Rs.Intersection(ranges.Range{Pos: off, Size: n}).Size()
++	if missing <= 0 {
+ 		return nil
+ 	}
+ 	du, err := diskusage.New(config.GetCacheDir())
+@@ -347,7 +393,7 @@ func (item *Item) reserveForWrite(off int64, n int) error {
+ 	if err != nil {
+ 		return err
+ 	}
+-	if du.Available >= uint64(reserve) && du.Available-uint64(reserve) >= uint64(n) {
++	if du.Available >= uint64(reserve) && du.Available-uint64(reserve) >= uint64(missing) {
+ 		return nil
+ 	}
+ 	select {
+diff --git a/vfs/vfscache/safe_write_test.go b/vfs/vfscache/safe_write_test.go
+index 8d1fe61..ec9d172 100644
+--- a/vfs/vfscache/safe_write_test.go
++++ b/vfs/vfscache/safe_write_test.go
+@@ -367,3 +367,65 @@ func TestMovedAmbiguousUploadStaysPending(t *testing.T) {
+ 	require.NoError(t, err)
+ 	require.Equal(t, actual, got)
+ }
++
++// Backend fixture operations use a local directory for bytes and an independent Drive ID map.
++func (f *replayBackend) SafeCheckName(ctx context.Context, id, name string) error {
++	if f.ids[id] != name {
++		return errors.New("unresolved canonical name")
++	}
++	for other, dest := range f.ids {
++		if other != id && dest == name {
++			return errors.New("duplicate Drive name")
++		}
++	}
++	return nil
++}
++func (f *replayBackend) SafeOwnsEmpty(context.Context, string, string, string) (bool, error) {
++	return false, nil
++}
++func (f *replayBackend) SafePromote(context.Context, string, string, string, string, string, fs.Object) (fs.Object, bool, error) {
++	return nil, false, errors.New("unexpected placeholder")
++}
++
++type competingWriter struct{ *replayBackend }
++
++func (f *competingWriter) SafeCreate(ctx context.Context, id, name string, payload fs.Object) (fs.Object, error) {
++	o, err := f.replayBackend.SafeCreate(ctx, id, name, payload)
++	f.ids["other-device"] = name
++	return o, err
++}
++func TestDuplicateDriveNameStaysPending(t *testing.T) {
++	_, c := newSafetyCache(t)
++	f := &competingWriter{&replayBackend{Fs: c.fremote, ids: map[string]string{}}}
++	c.fremote = f
++	c.opt.SafeWriteback = true
++	c.opt.WriteBack = 1 << 50
++	c.writeback.SetPaused(true)
++	i := c.Item("page.jpg")
++	itemWrite(t, i, "payload")
++	require.NoError(t, i.Close(nil))
++	require.ErrorContains(t, i.store(context.Background(), nil), "duplicate Drive name")
++	require.True(t, i.IsDirty())
++	delete(f.ids, "other-device")
++	require.NoError(t, i.store(context.Background(), nil))
++	require.False(t, i.IsDirty())
++	require.Equal(t, 1, f.starts)
++}
++func TestReserveCheckedBeforeBaseDownload(t *testing.T) {
++	r, c := newSafetyCache(t)
++	ctx := context.Background()
++	r.WriteObject(ctx, "page", "existing base", time.Now())
++	o, err := c.fremote.NewObject(ctx, "page")
++	require.NoError(t, err)
++	c.opt.SafeWriteback = true
++	c.opt.CacheMinFreeSpace = 1 << 60
++	i := c.Item("page")
++	require.NoError(t, i.Open(o))
++	require.Zero(t, i.info.Rs.Size())
++	n, err := i.WriteAt([]byte("x"), 1)
++	require.Error(t, err)
++	require.Zero(t, n)
++	require.Zero(t, i.info.Rs.Size())
++	require.False(t, i.IsDirty())
++	require.NoError(t, i.Close(nil))
++}

@@ -2,6 +2,8 @@
 package com.chiller3.rsaf.rclone
 
 import android.content.Context
+import android.system.Os
+import android.system.OsConstants
 import android.util.AtomicFile
 import com.chiller3.rsaf.binding.rcbridge.RbError
 import com.chiller3.rsaf.binding.rcbridge.Rcbridge
@@ -10,7 +12,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.IOException
 import java.security.MessageDigest
+import java.util.Base64
 import java.util.UUID
 import kotlin.concurrent.write
 
@@ -25,6 +29,7 @@ internal object RemoteDocuments {
     private var saved: Map<String, Binding>? = null
     private var byId = emptyMap<String, String>()
     private var byName = emptyMap<String, Binding>()
+    private var upToDate = false
 
     fun init(context: Context) {
         file = AtomicFile(File(context.noBackupFilesDir, "document-roots.json"))
@@ -34,7 +39,8 @@ internal object RemoteDocuments {
                 val row = json.getJSONArray(name)
                 Binding(row.getString(0), row.getString(1))
             }
-        } catch (_: FileNotFoundException) {
+        } catch (e: FileNotFoundException) {
+            if (file.baseFile.exists()) throw e
             null
         }
         refresh()
@@ -42,6 +48,8 @@ internal object RemoteDocuments {
 
     /** Called under the provider write lock, including when an RPC partially saves then throws. */
     fun <T> change(needsIdle: Boolean, operation: () -> T): T = PerformanceController.providerLock.write {
+        // Complete an interrupted publication before another edit can reuse the same name.
+        if (!upToDate) refresh()
         fun applyChange(): T = try {
             operation()
         } finally {
@@ -52,30 +60,50 @@ internal object RemoteDocuments {
 
     private fun refresh() {
         // A failed backend read, cache retirement or atomic write must leave old grants unavailable.
+        upToDate = false
         byName = emptyMap()
         byId = emptyMap()
         val before = saved
         val after = update(before, RcloneRpc.remoteConfigsRaw)
         if (before != after) {
-            if (before != null && before.any { (k, v) -> after[k] != v }) {
+            val retired = before.orEmpty().filter { (name, binding) -> after[name] != binding }.keys
+            if (retired.isNotEmpty()) {
                 val error = RbError()
-                if (!Rcbridge.rbRetireConfigCaches(error)) throw error.toException("retire reconfigured storage")
+                if (!Rcbridge.rbRetireConfigCaches(JSONArray(retired).toString(), error)) {
+                    throw error.toException("retire reconfigured storage")
+                }
                 ImagePrefetch.reset()
             }
             val json = JSONObject()
             for ((name, binding) in after) json.put(name, JSONArray().put(binding.id).put(binding.fingerprint))
-            val stream = file.startWrite()
-            try {
-                stream.write(json.toString().toByteArray(Charsets.UTF_8))
-                file.finishWrite(stream)
-            } catch (e: Exception) {
-                file.failWrite(stream)
-                throw e
-            }
+            persist(json.toString().toByteArray(Charsets.UTF_8))
             saved = after
         }
         byName = after
         byId = after.entries.associate { (name, binding) -> binding.id to name }
+        upToDate = true
+    }
+
+    private fun persist(bytes: ByteArray) {
+        val stream = file.startWrite()
+        try {
+            stream.write(bytes)
+            stream.fd.sync()
+        } catch (e: Exception) {
+            file.failWrite(stream)
+            throw e
+        }
+        // AtomicFile logs rename failures instead of reporting them to the caller.
+        file.finishWrite(stream)
+        if (!file.openRead().use { it.readBytes().contentEquals(bytes) }) {
+            throw IOException("Could not persist the storage connection identity")
+        }
+        val parent = Os.open(file.baseFile.parent, OsConstants.O_RDONLY or OsConstants.O_DIRECTORY, 0)
+        try {
+            Os.fsync(parent)
+        } finally {
+            Os.close(parent)
+        }
     }
 
     internal fun update(
@@ -117,8 +145,8 @@ internal object RemoteDocuments {
     }
 
     private fun digest(value: String): String =
-        android.util.Base64.encodeToString(MessageDigest.getInstance("SHA-256")
-            .digest(value.toByteArray(Charsets.UTF_8)), android.util.Base64.NO_WRAP)
+        Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256")
+            .digest(value.toByteArray(Charsets.UTF_8)))
 
     /** Callers hold the provider lock through translation and their entire storage operation. */
     fun toNative(id: String): String {

@@ -158,8 +158,9 @@ func TestRecoveryOnlySchedulesSealedUploads(t *testing.T) {
 	recoveryPair(t, dir, "torn/page", "extended", vfscache.Info{Dirty: true, Size: 4})
 	recoveryPair(t, dir, "retry/page", "held", vfscache.Info{Dirty: true, Size: 4})
 	recoveryPair(t, dir, "conflict/page", "held", vfscache.Info{Dirty: true, Size: 4, Issue: "conflict-copy"})
+	recoveryPair(t, dir, "duplicate/page", "held", vfscache.Info{Dirty: true, Size: 4, Issue: "duplicate-name"})
 	require.JSONEq(t, `["retry"]`, RbPerformanceRecoveryRemotes())
-	require.JSONEq(t, `["conflict","retry"]`, RbPerformanceManualRetryRemotes())
+	require.JSONEq(t, `["conflict","duplicate","retry"]`, RbPerformanceManualRetryRemotes())
 }
 
 func TestInterruptedDiscardRestart(t *testing.T) {
@@ -254,7 +255,7 @@ func TestDiscardReusesFormerDirectoryName(t *testing.T) {
 }
 
 func TestLiveInterruptedDiscard(t *testing.T) {
-	for _, failureAt := range []string{"none", "links", "vfs", "vfsMeta", "claim"} {
+	for _, failureAt := range []string{"none", "links", "resized", "vfs", "vfsMeta", "claim"} {
 		t.Run(failureAt, func(t *testing.T) {
 			dir := recoverySandbox(t)
 			ctx := context.Background()
@@ -274,7 +275,11 @@ func TestLiveInterruptedDiscard(t *testing.T) {
 			require.NoError(t, err)
 			v.Shutdown()
 			rel := filepath.Join(cachePrefix, cacheName)
-			id := recoveryPair(t, dir, rel, "writer", vfscache.Info{Dirty: true, WriterOpen: true, Size: 6})
+			info := vfscache.Info{Dirty: true, WriterOpen: true, Size: 6}
+			if failureAt == "resized" {
+				info.Size = 4
+			}
+			id := recoveryPair(t, dir, rel, "writer", info)
 			v = vfs.New(ctx, f, &opts)
 			key := "fixture:"
 			vfsInstances[key] = v
@@ -295,7 +300,13 @@ func TestLiveInterruptedDiscard(t *testing.T) {
 				recordOpen(key+"page", -1)
 				require.EqualValues(t, syscall.EBUSY, fault.Code)
 			}
-			if failureAt == "none" || opts.Links {
+			if failureAt == "resized" {
+				s := recoverySnap(t, id)
+				require.True(t, s.NeedsBackup)
+				require.False(t, RbRecoveryDiscard(id, s.Token, &fault))
+				digest := sha256.Sum256([]byte("writer"))
+				require.True(t, RbRecoveryDiscardWithBackup(id, s.Token, hex.EncodeToString(digest[:]), &fault))
+			} else if failureAt == "none" || opts.Links {
 				require.True(t, RbRecoveryDiscard(id, recoverySnap(t, id).Token, &fault), "errno %d", fault.Code)
 			} else {
 				injected := false

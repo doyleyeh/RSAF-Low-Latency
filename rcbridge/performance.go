@@ -486,9 +486,10 @@ func RbPerformanceManualRetryRemotes() string {
 func recoveryRemotes(includeConflicts bool) string {
 	seen := map[string]bool{}
 	for _, e := range diskEntries(config.GetCacheDir()) {
+		manual := e.info.Issue == "conflict-copy" || e.info.Issue == "duplicate-name" || e.info.Issue == "remote-location-changed"
 		if e.valid && e.data && e.info.Dirty && !e.info.Editing && !e.info.WriterOpen &&
 			e.info.ValidRanges() && e.info.Size == e.bytes && e.remote != "" &&
-			(includeConflicts || e.info.Issue != "conflict-copy") {
+			(includeConflicts || !manual) {
 			seen[e.remote] = true
 		}
 	}

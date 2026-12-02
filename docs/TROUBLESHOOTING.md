@@ -34,6 +34,10 @@ RSAF reads the selected file once to show its checksum and again when you confir
 
 ## Reconcile a verified conflict copy
 
+**Two items share the same name.** Drive can keep two distinct files with the same name in one folder. If the dashboard shows `duplicate-name`, keep the local copy and compare both Drive items from another device. Rename the competing item to a distinct name. Once the intended file has an unambiguous path, choose **Retry failed uploads**.
+
+**A reader created an empty file before it wrote the contents.** RSAF recognizes an untouched empty file it created and can put the finished contents at the requested name. On a Drive connection where RSAF cannot verify conditional metadata updates, it can keep the original empty object under a name beginning with `.rsaf-empty-`. Verify the finished file independently before removing an empty sibling. A competing edit is preserved for review.
+
 When Drive cannot safely update an existing binary in place, RSAF preserves the original and writes the local version to a sibling with `(conflict …)` in its name. The dashboard can continue to show a pending write for the original path. Subsequent edits to that path may be refused while the entry is protected.
 
 1. Close open files, pause background transfers, wait for active uploads to finish, and export the complete local recovery file to a destination outside RSAF. Keep independent copies of both versions you want to retain. A partial recovery export cannot complete this procedure.
