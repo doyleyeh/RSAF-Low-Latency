@@ -1,0 +1,55 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: MIT -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Open and save files in Google Drive through the Android file picker with RSAF Low-Latency Edition.">
+  <title>RSAF Low-Latency Edition for Android</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <a class="skip" href="#content">Skip to content</a>
+  <header>
+    <div class="wrap top">
+      <a class="brand" href="index.html">RSAF <span>Low-Latency Edition</span></a>
+      <nav aria-label="Main navigation">
+        <a href="index.html" aria-current="page">Overview</a>
+        <a href="privacy.html">Privacy</a>
+        <a href="terms.html">Terms</a>
+      </nav>
+    </div>
+  </header>
+  <main id="content" class="wrap">
+    <div class="intro">
+      <h1>Your Drive files in Android’s file picker</h1>
+      <p class="lede">RSAF Low-Latency Edition connects a Google Drive folder to Android apps that can open or save documents. A reader such as EhViewer can use the same folder for downloaded galleries.</p>
+      <a class="action" href="https://github.com/doyleyeh/RSAF-Low-Latency/blob/main/docs/USER_GUIDE.md">Read the user guide</a>
+    </div>
+    <div class="columns">
+      <section>
+        <h2>Connect a folder</h2>
+        <ol>
+          <li>Open <strong>Connect Google Drive</strong> in RSAF. Give the connection a name. To expose a particular folder, enter its Drive folder ID.</li>
+          <li>Choose your Google account and approve access. Open the connection in RSAF to see the files it provides.</li>
+          <li>In a compatible Android app, open the system file picker and select the file or folder you want that app to use.</li>
+        </ol>
+      </section>
+      <section>
+        <h2>Why Drive access is requested</h2>
+        <p>Android apps can use RSAF to browse existing folders and read, create, edit, rename or delete files. RSAF requests Google’s full Drive read/write scope to work with files you already own, including files created in other apps.</p>
+        <p>The optional folder ID limits the tree RSAF shows in the file picker. Google’s account authorization covers a broader scope. <a href="privacy.html">How RSAF handles your data</a></p>
+      </section>
+    </div>
+    <section class="endnote">
+      <h2>When a file reaches Drive</h2>
+      <p>RSAF keeps recently used bytes on your phone. When an app finishes writing a file, RSAF can upload it in the background. Open <strong>Performance and cache</strong> to check pending uploads and available storage.</p>
+    </section>
+  </main>
+  <footer class="wrap">
+    <a href="https://github.com/doyleyeh/RSAF-Low-Latency">Source on GitHub</a>
+    <a href="privacy.html">Privacy policy</a>
+    <a href="terms.html">Terms of service</a>
+  </footer>
+</body>
+</html>

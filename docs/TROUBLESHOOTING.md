@@ -1,0 +1,42 @@
+<!-- SPDX-License-Identifier: MIT -->
+# Troubleshooting and recovery
+
+| Symptom | What to check |
+|---|---|
+| EhViewer shows only local folders | Choose **Document** in the download-location chooser. Open the system picker's navigation drawer and select the RSAF remote. Confirm that the provider is unlocked and the remote enabled. |
+| Gallery imports finish with missing pages | Keep MIME filename extension handling enabled. Select a nested folder and compare actual file count, names and checksums. EhViewer can report a partially successful import. |
+| Google account selection or consent fails | Check the Google account authenticator, network, Drive API enablement, package and signing fingerprint. Make sure the consent configuration permits this account. Encrypted PC import uses a separate OAuth path. |
+| Google reports `UNREGISTERED_ON_API_CONSOLE` | Google could not match the requesting app to an Android OAuth client. Copy the exact package and SHA-1 shown by the installed app, select your intended Cloud project and register the pair under **Google Auth Platform → Clients**. Confirm the Drive API and test-user settings in that project, then retry after registration takes effect. [Android client authentication](https://developers.google.com/android/guides/client-auth) |
+| A previously authorized phone needs consent | Reopen **Connect Google Drive** with the same remote name, folder and account. For a PC-imported remote, preserve pending data before replacing credentials. |
+| Uploads stay pending | Check pause state, network, battery restrictions, device space and Drive quota. Open RSAF after a force-stop. Retry after resolving the cause. Use the current pending and failed counts to monitor progress. A saved recent error category can remain visible after recovery. Check remote size and checksum before removing a local copy. |
+| Disk usage exceeds the budget | The app counts active and inactive caches from every rclone backend. Open readers, pending writes and recovery data pin files. Close readers and let uploads complete, then use **Clear safe cache**. Android **Clear storage** and uninstall remove the entire private cache. |
+| Drive asks for consent again after a week | An External project in Testing has a seven-day test-user authorization for the Drive scope. For a phone-connected remote, use **Connect Google Drive** with the same remote name, account and folder ID. For a desktop-imported remote, renew the desktop authorization and protect pending data before importing a replacement configuration. [Google audience and expiry rules](https://support.google.com/cloud/answer/15549945) · [Longer-term setup options](USER_GUIDE.md#google-account-maintenance) |
+| Quota or throttling persists | Free Drive storage for a storage-quota error. For request throttling, allow backoff or reduce concurrency. Check the user's API quota dashboard. |
+| A conflict or partial file appears | Preserve both versions. Compare the Drive ID, revision, size and checksum. Close open files, pause transfers and let in-flight uploads finish before exporting. A partial export has the local file’s logical length. Missing sparse ranges appear as zeroes and interrupted bytes can be uncertain. It contains no validity map. Keep the source installation until recovery is verified. |
+| Offline pages are missing | The reader can need metadata or uncached ranges. Reconnect and retry. Check whether the working set fits the configured budget. |
+| APK update fails | Compare package, ABI, version code and signing certificate. Locate the original key before considering reinstallation. |
+
+## Resolve an interrupted local write
+
+If an app stops while writing a page, RSAF may retain a partial copy on the phone. The page can stay pending even when the upload count is zero. Use the recovery screen when you want to save those bytes elsewhere or give up that one local write.
+
+1. Close the file in the reader. Open **Settings → Performance and cache**, pause transfers, and wait for **Uploading** to reach zero.
+2. Choose **Recover local writes**. Find the entry by its remote and folder, especially when several files have the same name.
+3. To keep the available bytes, choose **Export copy** and select a destination outside RSAF, such as **Downloads**. An exported partial file can contain gaps that read as zeroes. Check the exported file before relying on it. Exporting leaves the pending entry available.
+4. If you decide to give up this write, choose **Discard local write…** for that entry. Review the path, size and SHA-256, then confirm with **Discard local write**. This permanently removes the selected local write. A file already on Drive keeps its current contents. Any changes that existed only in the discarded copy must be obtained again from their source.
+5. Resume transfers. Other queued files can then continue uploading. If the entry changed or is in use, reopen the recovery list after the writer finishes and review it again.
+
+The discard action applies to a recognized interrupted writer. Use the conflict procedure below if RSAF created a conflict copy.
+
+RSAF reads the selected file once to show its checksum and again when you confirm. A very large file can briefly delay other file requests during either read. If the app reports that the bytes were removed but cleanup needs a restart, close open files and reopen RSAF after restarting it. RSAF will use its saved recovery record to finish cleanup.
+
+## Reconcile a verified conflict copy
+
+When Drive cannot safely update an existing binary in place, RSAF preserves the original and writes the local version to a sibling with `(conflict …)` in its name. The dashboard can continue to show a pending write for the original path. Subsequent edits to that path may be refused while the entry is protected.
+
+1. Close open files, pause background transfers, wait for active uploads to finish, and export the complete local recovery file to a destination outside RSAF. Keep independent copies of both versions you want to retain. A partial recovery export cannot complete this procedure.
+2. Use an independent Drive client to compare the original with the conflict sibling by size and checksum. If the locally written version is the version you want at the original path, place those exact bytes at that path. Keep the older remote version under a separate name when you need both.
+3. Resume transfers and choose **Retry failed uploads**. RSAF rechecks the actual Drive object's identity, name, parent, size and checksum against the protected local file before clearing its pending state. If the original still differs or the check fails, the local entry stays protected. A process restart preserves the outstanding conflict.
+4. Reopen the original through SAF and verify the intended contents. Keep the independent copies until you have checked the library in its reader.
+
+A public issue should include the app revision, Android version, profile, backend and a synthetic reproduction. Keep credentials, tokens, private filenames, folder IDs and rclone configuration exports out of public issues.

@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<resources>
+    <string name="performance_prefetch_opt_in">Enable speculative image prefetch</string>
+    <string name="performance_title">Performance and cache</string>
+    <string name="performance_summary">Drive cache profiles, storage usage and background uploads</string>
+    <string name="performance_remote_enable">Use Drive performance profile</string>
+    <string name="performance_remote_summary">Apply the selected cache and transfer settings to this remote</string>
+    <string name="performance_active">Active profile · %1$s</string>
+    <string name="performance_storage">%1$s cached of %2$s target · %3$s free on device</string>
+    <string name="performance_queue">%1$d pending (%2$s) · %3$d uploading · %4$d completed</string>
+    <string name="performance_failures">Recent upload failures · %1$d</string>
+    <string name="performance_unavailable">Transfer information is unavailable</string>
+    <string name="performance_clear">Clear safe cache</string>
+    <string name="performance_pause">Pause transfers</string>
+    <string name="performance_resume">Resume transfers</string>
+    <string name="performance_retry">Retry failed uploads</string>
+    <string name="performance_profiles">Choose and customize a profile</string>
+    <string name="performance_save">Apply profile</string>
+    <string name="performance_applied">Changes applied</string>
+    <string name="performance_invalid">Enter values in range. Drive polling must be no longer than the directory cache lifetime.</string>
+    <string name="performance_cache_busy">Finish open file operations and resolve pending uploads before changing this configuration.</string>
+    <string name="performance_recovery">Recover local writes</string>
+    <string name="performance_recovery_hint">Pause transfers and close open files to export recovery data or discard an interrupted local write.</string>
+    <string name="performance_recovery_export">Export copy</string>
+    <string name="performance_recovery_checking">Checking the local file…</string>
+    <string name="performance_recovery_busy">Close open files, pause transfers, and wait for active uploads to finish. Then try again.</string>
+    <string name="performance_recovery_changed">The recovery entry changed. Reopen the list and check the file again.</string>
+    <string name="performance_discard_select">Discard local write…</string>
+    <string name="performance_discard_title">Discard interrupted write?</string>
+    <string name="performance_discard_warning">This permanently removes the selected local recovery data (%1$s) and cancels its pending write. To keep these bytes, choose Cancel and export a copy first.</string>
+    <string name="performance_discard_digest">Local SHA-256 · %1$s</string>
+    <string name="performance_discard_confirm">Discard local write</string>
+    <string name="performance_discard_done">The interrupted local write was discarded.</string>
+    <string name="performance_discard_finishing">The selected local recovery data was removed. Restart RSAF to finish checking its recovery record.</string>
+    <string name="performance_recovery_empty">No protected local files were found.</string>
+    <string name="performance_recovery_item">%1$s · %2$s</string>
+    <string name="performance_recovery_partial">%1$s · %2$s · partial or unverified data</string>
+    <string name="performance_recovery_destination">Choose a destination outside RSAF.</string>
+    <string name="performance_recovery_unavailable">Could not open the recovery data.</string>
+    <string name="performance_recovery_saved">Recovery copy saved. The pending upload is still protected.</string>
+    <string name="drive_replacement_test">Test safe file replacement</string>
+    <string name="drive_replacement_hint">Choose a disposable subfolder of this app’s Drive remote. The test creates a synthetic file and checks whether Drive rejects a competing edit.</string>
+    <string name="drive_replacement_verified">Drive rejected the stale edit and preserved the newer bytes. Conditional replacement is enabled for this remote.</string>
+    <string name="drive_replacement_wrong_provider">Choose a test subfolder in this app’s Google Drive remote.</string>
+    <string name="drive_replacement_unverified">The replacement test could not verify protection. Existing changed files will continue to use conflict handling.</string>
+</resources>

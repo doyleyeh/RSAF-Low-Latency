@@ -17,7 +17,6 @@ import android.util.Log
 import androidx.annotation.UiThread
 import androidx.core.app.ServiceCompat
 import com.chiller3.rsaf.Notifications
-import com.chiller3.rsaf.binding.rcbridge.Rcbridge
 
 /**
  * A dumb service to keep the process alive while files are open because ContentProviders don't get
@@ -36,7 +35,16 @@ class KeepAliveService : Service() {
 
         private var startedWithScanOnce = false
 
-        fun createIntent(context: Context, adjOpen: Int, adjUploading: Int, scanRemotes: Boolean) =
+        fun start(context: Context, adjOpen: Int, adjUploading: Int, scanRemotes: Boolean = false) {
+            try {
+                context.startForegroundService(createIntent(context, adjOpen, adjUploading, scanRemotes))
+            } catch (_: IllegalStateException) {
+                // Android may reject an FGS start while a background client holds a SAF grant.
+                UploadRecoveryJob.enqueue(context)
+            }
+        }
+
+        private fun createIntent(context: Context, adjOpen: Int, adjUploading: Int, scanRemotes: Boolean) =
             Intent(context, KeepAliveService::class.java).apply {
                 putExtra(EXTRA_ADJ_OPEN, adjOpen)
                 putExtra(EXTRA_ADJ_UPLOADING, adjUploading)
@@ -53,7 +61,8 @@ class KeepAliveService : Service() {
                 Log.d(TAG, "Already started with scan enabled once")
             } else {
                 startedWithScanOnce = true
-                context.startForegroundService(createIntent(context, 0, 0, true))
+                start(context, 0, 0, true)
+                UploadRecoveryJob.enqueue(context)
             }
         }
     }
@@ -118,7 +127,7 @@ class KeepAliveService : Service() {
         val adjUploading = intent.getIntExtra(EXTRA_ADJ_UPLOADING, 0)
 
         synchronized(monitorThread) {
-            monitorScanRemotes = intent.getBooleanExtra(EXTRA_SCAN_REMOTES, false)
+            monitorScanRemotes = monitorScanRemotes || intent.getBooleanExtra(EXTRA_SCAN_REMOTES, false)
         }
 
         updateState(
@@ -151,13 +160,11 @@ class KeepAliveService : Service() {
 
         handler.removeCallbacks(stopNowRunnable)
 
-        if (newState.total == 0) {
-            // The additional buffer is for the actual execution of the cache cleanup in case we hit
-            // the worst case where it doesn't begin executing until the very end of the window.
-            val waitFor = Rcbridge.rbCacheCleanupMaxWaitSeconds() + 5
-
-            Log.d(TAG, "Delayed exit in $waitFor seconds")
-            handler.postDelayed(stopNowRunnable, waitFor * 1000)
+        if (newState.open == 0 && newState.syncUploading == 0 && newState.asyncUploading == 0) {
+            // A future writeback retry can run as a constrained Android job.
+            if (newState.asyncPending > 0) UploadRecoveryJob.enqueue(this)
+            // Retention may span days. Idle cleanup does not need a foreground service.
+            handler.postDelayed(stopNowRunnable, 5_000)
         }
 
         updateForegroundNotification(newState)
@@ -175,10 +182,7 @@ class KeepAliveService : Service() {
         ServiceCompat.startForeground(this, Notifications.ID_KEEP_ALIVE, notification, type)
     }
 
-    // We generally don't allow async writeback, except when resuming incomplete uploads after the
-    // app is restarted. This is super ugly and relies on polling because there is no API, internal
-    // or external, to wait for writeback in a saner way. For sync writeback, we just rely on
-    // RcloneProvider updating our counters.
+    // The VFS queue supplies asynchronous upload state. The SAF callbacks track open descriptors.
     private fun monitorAsyncWriteback() {
         while (true) {
             val scan = synchronized(monitorThread) {
@@ -202,7 +206,9 @@ class KeepAliveService : Service() {
                         updateState(
                             state.copy(
                                 asyncUploading = progress.uploading,
-                                asyncPending = progress.pending,
+                                asyncPending = if (PerformanceController.online && !PerformanceController.options.paused) {
+                                    progress.pending
+                                } else 0,
                             ),
                             false,
                         )

@@ -1,0 +1,457 @@
+diff --git a/backend/drive/drive.go b/backend/drive/drive.go
+index 2ae4688..30c5e5b 100644
+--- a/backend/drive/drive.go
++++ b/backend/drive/drive.go
+@@ -853,6 +853,10 @@ type Options struct {
+ 
+ // Fs represents a remote drive server
+ type Fs struct {
++	mediaProofMu       sync.Mutex
++	mediaProofChecked  bool
++	mediaProofVerified bool
++
+ 	name             string             // name of this remote
+ 	root             string             // the path we are working on
+ 	opt              Options            // parsed options
+diff --git a/backend/drive/safe_media_proof.go b/backend/drive/safe_media_proof.go
+new file mode 100644
+index 0000000..c69270f
+--- /dev/null
++++ b/backend/drive/safe_media_proof.go
+@@ -0,0 +1,192 @@
++package drive
++
++import (
++	"context"
++	"crypto/md5"
++	"crypto/sha256"
++	"encoding/hex"
++	"errors"
++	"fmt"
++	"net/http"
++	"os"
++	"path"
++	"path/filepath"
++	"strings"
++
++	"github.com/rclone/rclone/fs/config"
++	driveapi "google.golang.org/api/drive/v3"
++	"google.golang.org/api/googleapi"
++)
++
++const proofFormat = "rsaf-signed-media-condition-v1"
++const probeMime = "application/octet-stream"
++const probeA = "RSAF synthetic A"
++const probeB = "RSAF synthetic B"
++const probeC = "RSAF synthetic C"
++
++func matchesProbe(info *driveapi.File, id, body string) bool {
++	sum := md5.Sum([]byte(body))
++	return info != nil && info.Id == id && info.Size == int64(len(body)) && strings.EqualFold(info.Md5Checksum, hex.EncodeToString(sum[:])) && !info.Trashed
++}
++func strongValidator(info *driveapi.File) string {
++	if info == nil {
++		return ""
++	}
++	v := info.ServerResponse.Header.Get("ETag")
++	if len(v) < 3 || v[0] != '"' || v[len(v)-1] != '"' {
++		return ""
++	}
++	return v
++}
++
++// The fixture must be a newly created disposable binary. No caller's library object is a probe.
++func mediaRace(id string, get func() (*driveapi.File, error), put func(string, string) (*driveapi.File, error)) (bool, error) {
++	first, err := get()
++	if err != nil {
++		return false, err
++	}
++	if !matchesProbe(first, id, probeA) {
++		return false, errors.New("unexpected synthetic probe body")
++	}
++	legacy := strongValidator(first)
++	if legacy == "" {
++		return false, nil
++	}
++	second, err := put(probeB, legacy)
++	if err != nil {
++		return false, err
++	}
++	if !matchesProbe(second, id, probeB) {
++		return false, errors.New("synthetic update was not committed")
++	}
++	current, err := get()
++	if err != nil {
++		return false, err
++	}
++	if !matchesProbe(current, id, probeB) || strongValidator(current) == "" || strongValidator(current) == legacy {
++		return false, nil
++	}
++	_, err = put(probeC, legacy)
++	var ge *googleapi.Error
++	if err == nil {
++		return false, nil
++	}
++	if !errors.As(err, &ge) || ge.Code != http.StatusPreconditionFailed {
++		return false, err
++	}
++	latest, err := get()
++	if err != nil {
++		return false, err
++	}
++	return matchesProbe(latest, id, probeB) && strongValidator(latest) == strongValidator(current), nil
++}
++
++func digestString(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:]) }
++func (f *Fs) proofPath() string {
++	return filepath.Join(config.GetCacheDir(), "rsaf-conditional-proofs", digestString(proofFormat+"\x00"+f.name))
++}
++func (f *Fs) proofIdentity(ctx context.Context) (string, error) {
++	var about *driveapi.About
++	err := f.pacer.Call(func() (bool, error) {
++		var err error
++		about, err = f.svc.About.Get().Fields("user(permissionId)").Context(ctx).Do()
++		return f.shouldRetry(ctx, err)
++	})
++	if err != nil {
++		return "", err
++	}
++	if about == nil || about.User == nil || about.User.PermissionId == "" {
++		return "", errors.New("Drive account identity unavailable")
++	}
++	return digestString(strings.Join([]string{proofFormat, f.svc.BasePath, f.rootFolderID, f.opt.TeamDriveID, about.User.PermissionId}, "\x00")), nil
++}
++func (f *Fs) hasMediaProof(ctx context.Context) bool {
++	f.mediaProofMu.Lock()
++	defer f.mediaProofMu.Unlock()
++	if f.mediaProofChecked {
++		return f.mediaProofVerified
++	}
++	raw, err := os.ReadFile(f.proofPath())
++	if errors.Is(err, os.ErrNotExist) {
++		f.mediaProofChecked = true
++		return false
++	}
++	if err != nil || len(raw) != 64 {
++		return false
++	}
++	current, err := f.proofIdentity(ctx)
++	if err != nil {
++		return false
++	}
++	f.mediaProofChecked = true
++	f.mediaProofVerified = string(raw) == current
++	return f.mediaProofVerified
++}
++
++// Calibrate only in the non-root synthetic directory explicitly chosen by the benchmark/setup.
++// A failed calibration revokes earlier evidence. The fixture's generated ID bounds cleanup.
++func (f *Fs) SafeVerifyMediaRace(ctx context.Context, folder string) (err error) {
++	if folder == "" || folder == "." || folder == ".." || path.Clean(folder) != folder || strings.HasPrefix(folder, "../") || strings.HasPrefix(folder, "/") {
++		return errors.New("choose a synthetic test directory below the Drive root")
++	}
++	f.mediaProofMu.Lock()
++	defer f.mediaProofMu.Unlock()
++	f.mediaProofChecked = true
++	f.mediaProofVerified = false
++	location := f.proofPath()
++	if err = os.Remove(location); err != nil && !errors.Is(err, os.ErrNotExist) {
++		return err
++	}
++	parent, err := f.dirCache.FindDir(ctx, folder, false)
++	if err != nil {
++		return err
++	}
++	if parent == "root" || actualID(parent) == actualID(f.rootFolderID) {
++		return errors.New("Drive root cannot be used as a test directory")
++	}
++	identity, err := f.proofIdentity(ctx)
++	if err != nil {
++		return err
++	}
++	id, err := f.SafeReserveID(ctx)
++	if err != nil {
++		return err
++	}
++	meta := &driveapi.File{Id: id, Name: ".rsaf-conditional-test-" + id + ".bin", Parents: []string{actualID(parent)}, MimeType: probeMime}
++	_, err = f.svc.Files.Create(meta).Media(strings.NewReader(probeA), googleapi.ContentType(probeMime), googleapi.ChunkSize(0)).
++		Fields("id").SupportsAllDrives(true).Context(ctx).Do()
++	if err != nil {
++		return err
++	}
++	get := func() (*driveapi.File, error) { return f.getFile(ctx, id, partialFields) }
++	put := func(body, etag string) (*driveapi.File, error) {
++		return f.conditionalMedia(ctx, id, &driveapi.File{}, strings.NewReader(body), probeMime, etag)
++	}
++	supported, raceErr := mediaRace(id, get, put)
++	// The ID came from this invocation. Only remove known synthetic contents still in the fixture.
++	owned, err := get()
++	if err != nil {
++		return err
++	}
++	if owned.Name != meta.Name || len(owned.Parents) != 1 || owned.Parents[0] != actualID(parent) ||
++		(!matchesProbe(owned, id, probeA) && !matchesProbe(owned, id, probeB) && !matchesProbe(owned, id, probeC)) {
++		return errors.New("probe changed unexpectedly; left in synthetic test directory")
++	}
++	if err = f.delete(ctx, id, false); err != nil {
++		return fmt.Errorf("unable to clean synthetic probe: %w", err)
++	}
++	if raceErr != nil {
++		return raceErr
++	}
++	if !supported {
++		return errors.New("conditional binary updates not verified; conflict-copy protection remains active")
++	}
++	if err = os.MkdirAll(filepath.Dir(location), 0700); err != nil {
++		return err
++	}
++	if err = os.WriteFile(location, []byte(identity), 0600); err != nil {
++		return err
++	}
++	f.mediaProofVerified = true
++	return nil
++}
+diff --git a/backend/drive/safe_media_proof_test.go b/backend/drive/safe_media_proof_test.go
+new file mode 100644
+index 0000000..86b08eb
+--- /dev/null
++++ b/backend/drive/safe_media_proof_test.go
+@@ -0,0 +1,59 @@
++package drive
++
++import (
++	"crypto/md5"
++	"encoding/hex"
++	"net/http"
++	"strconv"
++	"testing"
++
++	driveapi "google.golang.org/api/drive/v3"
++	"google.golang.org/api/googleapi"
++)
++
++func TestMediaProofRejectsIgnoredStaleCondition(t *testing.T) {
++	for _, enforce := range []bool{false, true} {
++		body, revision := probeA, 1
++		get := func() (*driveapi.File, error) {
++			sum := md5.Sum([]byte(body))
++			return &driveapi.File{Id: "disposable", Size: int64(len(body)), Md5Checksum: hex.EncodeToString(sum[:]),
++				ServerResponse: googleapi.ServerResponse{Header: http.Header{"Etag": {strconv.Quote(strconv.Itoa(revision))}}}}, nil
++		}
++		put := func(data, condition string) (*driveapi.File, error) {
++			now, _ := get()
++			if enforce && condition != strongValidator(now) {
++				return nil, &googleapi.Error{Code: 412}
++			}
++			body = data
++			revision++
++			return get()
++		}
++		good, err := mediaRace("disposable", get, put)
++		if err != nil || good != enforce {
++			t.Fatalf("enforce=%v verified=%v err=%v", enforce, good, err)
++		}
++		if good && body != probeB {
++			t.Fatal("stale writer changed committed bytes")
++		}
++	}
++}
++
++func TestCommittedIDMustRemainAtExpectedLocation(t *testing.T) {
++	info := &driveapi.File{Id: "stable", Name: "page.jpg", Parents: []string{"gallery"}, Md5Checksum: "unchanged"}
++	if !matchesCommitLocation(info, "stable", "page.jpg", "gallery") {
++		t.Fatal("correct location rejected")
++	}
++	for _, change := range []func(*driveapi.File){
++		func(f *driveapi.File) { f.Name = "edited.jpg" },
++		func(f *driveapi.File) { f.Parents = []string{"elsewhere"} },
++		func(f *driveapi.File) { f.Parents = nil },
++		func(f *driveapi.File) { f.Trashed = true },
++		func(f *driveapi.File) { f.Id = "other" },
++	} {
++		before := *info
++		change(&before)
++		if matchesCommitLocation(&before, "stable", "page.jpg", "gallery") {
++			t.Fatal("changed object location accepted")
++		}
++	}
++}
+diff --git a/backend/drive/safe_write.go b/backend/drive/safe_write.go
+new file mode 100644
+index 0000000..50aae83
+--- /dev/null
++++ b/backend/drive/safe_write.go
+@@ -0,0 +1,173 @@
++package drive
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"strings"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fs/hash"
++	driveapi "google.golang.org/api/drive/v3"
++	"google.golang.org/api/googleapi"
++)
++
++func (f *Fs) SafeReserveID(ctx context.Context) (string, error) {
++	var ids *driveapi.GeneratedIds
++	err := f.pacer.Call(func() (bool, error) {
++		var err error
++		ids, err = f.svc.Files.GenerateIds().Count(1).Space("drive").Context(ctx).Do()
++		return f.shouldRetry(ctx, err)
++	})
++	if err != nil {
++		return "", err
++	}
++	if ids == nil || len(ids.Ids) != 1 || ids.Ids[0] == "" {
++		return "", errors.New("Drive returned no reserved ID")
++	}
++	return ids.Ids[0], nil
++}
++
++func (f *Fs) SafeByID(ctx context.Context, id, name string) (fs.Object, error) {
++	info, err := f.getFile(ctx, id, partialFields)
++	var e *googleapi.Error
++	if errors.As(err, &e) && e.Code == http.StatusNotFound {
++		return nil, fs.ErrorObjectNotFound
++	}
++	if err != nil {
++		return nil, err
++	}
++	if err := f.requireCommitLocation(ctx, name, id, info); err != nil {
++		return nil, err
++	}
++	return f.newObjectWithInfo(ctx, name, info)
++}
++
++func (f *Fs) SafeCreate(ctx context.Context, id, name string, payload fs.Object) (fs.Object, error) {
++	meta, err := f.createFileInfo(ctx, name, payload.ModTime(ctx))
++	if err != nil {
++		return nil, err
++	}
++	meta.Id, meta.MimeType = id, fs.MimeTypeFromName(name)
++	in, err := payload.Open(ctx)
++	if err != nil {
++		return nil, err
++	}
++	defer in.Close()
++	var info *driveapi.File
++	if payload.Size() < int64(f.opt.UploadCutoff) {
++		err = f.pacer.CallNoRetry(func() (bool, error) {
++			info, err = f.svc.Files.Create(meta).Media(in, googleapi.ContentType(meta.MimeType), googleapi.ChunkSize(0)).
++				Fields(partialFields).SupportsAllDrives(true).Context(ctx).Do()
++			return f.shouldRetry(ctx, err)
++		})
++	} else {
++		info, err = f.Upload(ctx, in, payload.Size(), meta.MimeType, "", name, meta)
++	}
++	if err != nil {
++		var ge *googleapi.Error
++		if errors.As(err, &ge) && ge.Code == http.StatusConflict {
++			return f.SafeByID(ctx, id, name)
++		}
++		return nil, err
++	}
++	if err := f.requireCommitLocation(ctx, name, id, info); err != nil {
++		return nil, err
++	}
++	return f.newObjectWithInfo(ctx, name, info)
++}
++
++// Existing binary writes use one conditional media PATCH. A changed/deleted base, absent strong
++// validator, or a resumable update whose precondition cannot cover the final chunk needs a sibling.
++func (f *Fs) SafeReplace(ctx context.Context, id, name string, payload fs.Object, fingerprint string) (fs.Object, bool, error) {
++	if !f.hasMediaProof(ctx) || isShortcutID(id) || payload.Size() >= int64(f.opt.UploadCutoff) || fingerprint == "" {
++		return nil, false, nil
++	}
++	info, err := f.getFile(ctx, id, partialFields)
++	if err != nil {
++		return nil, false, err
++	}
++	if err := f.requireCommitLocation(ctx, name, id, info); err != nil {
++		return nil, false, err
++	}
++	etag := info.ServerResponse.Header.Get("ETag")
++	if info.Trashed || info.Md5Checksum == "" || len(etag) < 2 || !strings.HasPrefix(etag, "\"") || !strings.HasSuffix(etag, "\"") {
++		return nil, false, nil
++	}
++	old, err := f.newObjectWithInfo(ctx, name, info)
++	if err != nil {
++		return nil, false, err
++	}
++	if fs.Fingerprint(ctx, old, false) != fingerprint {
++		return nil, false, nil
++	}
++	in, err := payload.Open(ctx)
++	if err != nil {
++		return nil, false, err
++	}
++	defer in.Close()
++	meta := &driveapi.File{ModifiedTime: payload.ModTime(ctx).Format(timeFormatOut)}
++	updated, err := f.conditionalMedia(ctx, id, meta, in, info.MimeType, etag)
++	var ge *googleapi.Error
++	if errors.As(err, &ge) && ge.Code == http.StatusPreconditionFailed {
++		return nil, false, nil
++	}
++	if err != nil {
++		return nil, false, err
++	}
++	sum, err := payload.Hash(ctx, hash.MD5)
++	if err != nil {
++		return nil, false, err
++	}
++	if updated.Id != id || sum == "" || !strings.EqualFold(updated.Md5Checksum, sum) || updated.Size != payload.Size() {
++		return nil, false, fmt.Errorf("Drive returned inconsistent conditional-update metadata")
++	}
++	if err := f.requireCommitLocation(ctx, name, id, updated); err != nil {
++		return nil, false, err
++	}
++	o, err := f.newObjectWithInfo(ctx, name, updated)
++	return o, true, err
++}
++
++// Shared by synthetic calibration and real binary writes, including the request endpoint,
++// media encoding, header placement, and retry semantics.
++func (f *Fs) conditionalMedia(ctx context.Context, id string, meta *driveapi.File, body io.Reader, mimeType, etag string) (updated *driveapi.File, err error) {
++	call := f.svc.Files.Update(id, meta).Media(body, googleapi.ContentType(mimeType), googleapi.ChunkSize(0)).
++		Fields(partialFields).SupportsAllDrives(true).Context(ctx)
++	if etag != "" {
++		call.Header().Set("If-Match", etag)
++	}
++	err = f.pacer.CallNoRetry(func() (bool, error) { updated, err = call.Do(); return f.shouldRetry(ctx, err) })
++	return updated, err
++}
++
++type changedCommitLocation struct{}
++
++func (changedCommitLocation) Error() string {
++	return "Drive object is no longer at its expected location; cached bytes retained"
++}
++func (changedCommitLocation) SafetyIssue() string { return "remote-location-changed" }
++
++func matchesCommitLocation(info *driveapi.File, id, leaf, parent string) bool {
++	return info != nil && !info.Trashed && info.Id == id && info.Name == leaf &&
++		len(info.Parents) == 1 && info.Parents[0] == parent
++}
++func (f *Fs) requireCommitLocation(ctx context.Context, name, id string, info *driveapi.File) error {
++	leaf, parent, err := f.dirCache.FindPath(ctx, name, false)
++	if err != nil {
++		return err
++	}
++	parent = actualID(parent)
++	if parent == "root" {
++		parent, err = f.getRootID(ctx)
++		if err != nil {
++			return err
++		}
++	}
++	if !matchesCommitLocation(info, id, f.opt.Enc.FromStandardName(leaf), parent) {
++		return changedCommitLocation{}
++	}
++	return nil
++}

@@ -17,6 +17,7 @@ object RcloneRpc {
     private const val CUSTOM_OPT_SOFT_BLOCKED = CUSTOM_OPT_PREFIX + "soft_blocked"
     private const val CUSTOM_OPT_DYNAMIC_SHORTCUT = CUSTOM_OPT_PREFIX + "dynamic_shortcut"
     private const val CUSTOM_OPT_THUMBNAILS = CUSTOM_OPT_PREFIX + "thumbnails"
+    private const val CUSTOM_OPT_PERFORMANCE_DISABLED = CUSTOM_OPT_PREFIX + "performance_disabled"
     private const val CUSTOM_OPT_REPORT_USAGE = CUSTOM_OPT_PREFIX + "report_usage"
     private const val CUSTOM_OPT_VFS_OPTIONS_PREFIX = CUSTOM_OPT_PREFIX + "vfs:"
 
@@ -34,6 +35,7 @@ object RcloneRpc {
                 || key == CUSTOM_OPT_DYNAMIC_SHORTCUT
                 || key == CUSTOM_OPT_THUMBNAILS
                 || key == CUSTOM_OPT_REPORT_USAGE
+                || key == CUSTOM_OPT_PERFORMANCE_DISABLED
                 || key.startsWith(CUSTOM_OPT_VFS_OPTIONS_PREFIX)
 
     /**
@@ -166,7 +168,7 @@ object RcloneRpc {
     }
 
     /** Delete a remote from the configuration. */
-    fun deleteRemote(remote: String) {
+    fun deleteRemote(remote: String) = PerformanceController.ifConfigurationIdle {
         invoke("config/delete", JSONObject(mapOf("name" to remote)))
 
         // The RPC call will not clear out fs/vfs caches, so we'll do that manually here. Otherwise,
@@ -316,8 +318,9 @@ object RcloneRpc {
             val option: ProviderOption?,
         )
 
+        private val editingExisting = remote in remoteNames
         private var questions = mutableListOf<Question>().apply {
-            if (remote !in remoteNames) {
+            if (!editingExisting) {
                 add(Question(
                     prevAnswer = null,
                     state = null,
@@ -405,7 +408,12 @@ object RcloneRpc {
                 "config/update"
             }
 
-            val output = invoke(method, input)
+            val output = if (editingExisting) {
+                // Generic reconfiguration can change the Drive account, root or backend identity.
+                PerformanceController.ifConfigurationIdle { invoke(method, input) }
+            } else {
+                invoke(method, input)
+            }
 
             var savedAnswer = answer
 
@@ -519,19 +527,23 @@ object RcloneRpc {
     }
 
     data class RemoteConfig(
+        val type: String? = null,
         val hardBlocked: Boolean? = null,
         val softBlocked: Boolean? = null,
         val dynamicShortcut: Boolean? = null,
         val thumbnails: Boolean? = null,
         val reportUsage: Boolean? = null,
+        val performanceDisabled: Boolean? = null,
         val vfsOptions: Map<String, String>? = null,
     ) {
         constructor(config: Map<String, String>) : this(
+            type = config["type"],
             hardBlocked = config[CUSTOM_OPT_HARD_BLOCKED]?.toBooleanStrictOrNull(),
             softBlocked = config[CUSTOM_OPT_SOFT_BLOCKED]?.toBooleanStrictOrNull(),
             dynamicShortcut = config[CUSTOM_OPT_DYNAMIC_SHORTCUT]?.toBooleanStrictOrNull(),
             thumbnails = config[CUSTOM_OPT_THUMBNAILS]?.toBooleanStrictOrNull(),
             reportUsage = config[CUSTOM_OPT_REPORT_USAGE]?.toBooleanStrictOrNull(),
+            performanceDisabled = config[CUSTOM_OPT_PERFORMANCE_DISABLED]?.toBooleanStrictOrNull(),
             vfsOptions = config
                 .asSequence()
                 .filter { it.key.startsWith(CUSTOM_OPT_VFS_OPTIONS_PREFIX) }
@@ -545,6 +557,7 @@ object RcloneRpc {
             dynamicShortcut?.let { put(CUSTOM_OPT_DYNAMIC_SHORTCUT, it.toString()) }
             thumbnails?.let { put(CUSTOM_OPT_THUMBNAILS, it.toString()) }
             reportUsage?.let { put(CUSTOM_OPT_REPORT_USAGE, it.toString()) }
+            performanceDisabled?.let { put(CUSTOM_OPT_PERFORMANCE_DISABLED, it.toString()) }
             vfsOptions?.let { it.mapKeysTo(this) { e -> CUSTOM_OPT_VFS_OPTIONS_PREFIX + e.key } }
         }
 
@@ -554,6 +567,7 @@ object RcloneRpc {
             key == CUSTOM_OPT_DYNAMIC_SHORTCUT -> dynamicShortcut != null
             key == CUSTOM_OPT_THUMBNAILS -> thumbnails != null
             key == CUSTOM_OPT_REPORT_USAGE -> reportUsage != null
+            key == CUSTOM_OPT_PERFORMANCE_DISABLED -> performanceDisabled != null
             key.startsWith(CUSTOM_OPT_VFS_OPTIONS_PREFIX) -> vfsOptions != null
             else -> false
         }

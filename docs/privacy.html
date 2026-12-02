@@ -1,0 +1,53 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: MIT -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="How RSAF Low-Latency Edition accesses, uses, stores and shares data from Google Drive and how to manage access.">
+  <title>Privacy policy · RSAF Low-Latency Edition</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <a class="skip" href="#content">Skip to content</a>
+  <header>
+    <div class="wrap top">
+      <a class="brand" href="index.html">RSAF <span>Low-Latency Edition</span></a>
+      <nav aria-label="Main navigation">
+        <a href="index.html">Overview</a>
+        <a href="privacy.html" aria-current="page">Privacy</a>
+        <a href="terms.html">Terms</a>
+      </nav>
+    </div>
+  </header>
+  <main id="content" class="wrap">
+    <article class="reading">
+      <h1>Privacy policy</h1>
+      <p class="lede">RSAF Low-Latency Edition connects storage accounts you choose to Android’s document picker. This policy covers the app’s Google Drive connection and this project website.</p>
+      <h2>Information the app uses</h2>
+      <p>When you choose a Google account on Android, RSAF records its account name, the connection name and any root folder ID you enter. Android’s Google account service supplies OAuth access tokens so RSAF can send authorized requests to Google Drive. Google handles account sign-in. You can also import an rclone configuration, which may contain its own credentials.</p>
+      <p>To list, open and save documents, the app handles file contents and metadata such as names, IDs, folders, types, sizes, modification times and available checksums. It uses these data for browsing, thumbnails, reading and editing, and for verifying uploads or recovering interrupted writes.</p>
+      <h2>Where data goes</h2>
+      <p>For the built-in Drive connection, file content and API requests travel directly between the phone and Google. File bytes and metadata are also available to Android apps you authorize through the document picker. A folder grant can give the receiving app access to its children. Other storage services you configure receive the requests needed for those connections.</p>
+      <p>The project operates no file relay or account database. The app does not sell Google user data or use it for advertising. Its use and transfer of information received from Google APIs adhere to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the Limited Use requirements.</p>
+      <h2>On-device storage and backups</h2>
+      <p>The app encrypts its on-device rclone configuration with a password protected by Android Keystore. It keeps cached file bytes, metadata and pending uploads in app-private storage. Cache settings control cleanup of eligible files. Open or interrupted writes can remain beyond the configured age or size limit while recovery is needed.</p>
+      <p>Optional Android backup covers settings and the remote configuration when Android reports encrypted transport or direct device transfer. An exported configuration can include credentials. Set an export password and choose a destination you control. Diagnostic summaries can be exported manually. Optional verbose logs can contain sensitive details.</p>
+      <h2>Removing access and copies</h2>
+      <ul>
+        <li>To end RSAF’s Google authorization, remove its access in <a href="https://myaccount.google.com/connections">Google Account connections</a>. You can also turn off <strong>Allow external app access</strong> for a connection to stop exposing it through the picker.</li>
+        <li>To free eligible local file data, use <strong>Performance and cache → Clear safe cache</strong>. Finish uploads or export recoverable writes before clearing Android app storage or uninstalling, because these actions erase pending local data.</li>
+        <li>Files uploaded to Drive remain in your Google account until you manage or delete them. Manage copies you exported or granted to another app at the destination as well.</li>
+      </ul>
+      <h2>This website and support</h2>
+      <p>This static site uses no analytics scripts or sign-in forms. GitHub Pages logs visitors’ IP addresses for security when serving the site. <a href="https://docs.github.com/en/pages/getting-started-with-github-pages/what-is-github-pages#data-collection">GitHub Pages data collection</a></p>
+      <p>For private questions, use the support email shown on the app’s Google consent screen. For general questions, use <a href="https://github.com/doyleyeh/RSAF-Low-Latency/issues">project issues</a>. Issues are public, so keep credentials, private file names and configuration exports out of reports.</p>
+    </article>
+  </main>
+  <footer class="wrap">
+    <a href="https://github.com/doyleyeh/RSAF-Low-Latency">Source on GitHub</a>
+    <a href="privacy.html">Privacy policy</a>
+    <a href="terms.html">Terms of service</a>
+  </footer>
+</body>
+</html>

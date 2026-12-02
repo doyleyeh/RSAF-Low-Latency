@@ -1,89 +1,83 @@
+name: Android build and test
 on:
   push:
-    branches:
-      - master
+    branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      sign_release:
+        description: Build the personal release with repository signing secrets
+        type: boolean
+        default: false
+permissions:
+  contents: read
+
 jobs:
-  build-app:
-    name: Build app
+  android:
     runs-on: ubuntu-latest
-    env:
-      androidArch: x86_64
+    timeout-minutes: 150
     steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
-
-      - name: Validate gradle wrapper checksum
-        uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
-
-      - name: Set up JDK 21
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          distribution: 'temurin'
+          distribution: temurin
           java-version: 21
           cache: gradle
-
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          cache-dependency-path: rcbridge/go.sum
           go-version-file: rcbridge/go.mod
-
-      - name: Get NDK version
-        id: get_version
-        shell: bash
+          cache-dependency-path: rcbridge/go.sum
+      - name: Install pinned tools
+        run: sdkmanager 'platforms;android-35' 'platforms;android-37.2' 'build-tools;37.0.0' 'ndk;30.0.16248370'
+      - name: Build and lint
         run: |
-          sed -nr \
-              -e 's/^\s*(compileSdk)\s*(=)\s([0-9]+).*$/\1\2\3/p' \
-              -e 's/^\s*(ndkVersion)\s*(=)\s"(.+)".*$/\1\2\3/p' \
-              app/build.gradle.kts \
-              >> "${GITHUB_OUTPUT}"
-
-      - name: Enable KVM
+          ./gradlew :app:assembleDebug :app:lintDebug :app:testDebugUnitTest
+          ./gradlew -p benchmarks/client assembleDebug
+      - name: Run native storage and account transport checks
+        working-directory: rcbridge
         run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          go test androidtransport.go androidaccount_test.go
+          cd rclone-safety
+          go test -timeout 10m ./vfs/vfscache ./vfs/vfscache/writeback ./backend/drive
+      - name: Enable emulator acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-
-      - name: AVD cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: avd-cache
-        with:
-          path: |
-            ~/.android/avd/*
-            ~/.android/adb*
-          key: avd-${{ steps.get_version.outputs.compileSdk }}-${{ env.androidArch }}
-
-      - name: Create AVD snapshot
-        if: steps.avd-cache.outputs.cache-hit != 'true'
+      - name: Run Android tests
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
-          # TODO: Remove after Google publishes AOSP-based image.
+          api-level: 35
+          arch: x86_64
           target: google_apis
-          # TODO: Temporarily use API 36 until the action supports 37.
-          # api-level: ${{ steps.get_version.outputs.compileSdk }}.0
-          api-level: 36
-          arch: ${{ env.androidArch }}
-          ndk: ${{ steps.get_version.outputs.ndkVersion }}
-          force-avd-creation: false
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          disable-animations: false
-          script: echo "Generated AVD snapshot for caching."
-
-      - name: Build and test
-        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
-        with:
-          # TODO: Remove after Google publishes AOSP-based image.
-          target: google_apis
-          # TODO: Temporarily use API 36 until the action supports 37.
-          # api-level: ${{ steps.get_version.outputs.compileSdk }}.0
-          api-level: 36
-          arch: ${{ env.androidArch }}
-          ndk: ${{ steps.get_version.outputs.ndkVersion }}
-          force-avd-creation: false
-          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: true
-          # Debug build only since release builds require a signing key
-          script: ./gradlew --no-daemon build connectedDebugAndroidTest -x assembleRelease
+          script: ./gradlew :app:connectedDebugAndroidTest
+      - name: Package verified debug APKs
+        run: python3 tools/package_apks.py --variant debug --apksigner "$ANDROID_HOME/build-tools/37.0.0/apksigner" --output dist/debug
+      - name: Sign and verify release APKs
+        if: github.event_name == 'workflow_dispatch' && inputs.sign_release && github.ref_name == github.event.repository.default_branch
+        env:
+          KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSPHRASE: ${{ secrets.RELEASE_KEY_PASSPHRASE }}
+          RELEASE_KEYSTORE_PASSPHRASE: ${{ secrets.RELEASE_KEYSTORE_PASSPHRASE }}
+        run: |
+          set -eu
+          : "${KEYSTORE_BASE64:?Configure the release keystore first}"
+          umask 077
+          export RELEASE_KEYSTORE="$RUNNER_TEMP/rsaf-release.p12"
+          trap 'rm -f "$RELEASE_KEYSTORE"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RELEASE_KEYSTORE"
+          ./gradlew :app:assembleRelease
+          python3 tools/package_apks.py --variant release --apksigner "$ANDROID_HOME/build-tools/37.0.0/apksigner" --output dist/release
+      - name: Upload APKs, revision and SHA-256
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: rsaf-low-latency-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error

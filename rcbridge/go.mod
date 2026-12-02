@@ -7,6 +7,9 @@ require (
 	golang.org/x/mobile v0.0.0-20261117202452-47699113848a
 )
 
+// Materialized from the checksum-pinned Go module by prepareRclone.
+replace github.com/rclone/rclone v1.76.0 => ./rclone-safety
+
 // https://github.com/chenxiaolong/RSAF/issues/268
 // https://github.com/t3rm1n4l/go-mega/pull/61
 replace github.com/t3rm1n4l/go-mega v0.0.0-20260717075258-c6acd6a5bd04 => github.com/chenxiaolong/go-mega v0.0.0-20260731225321-0ece8089a5c0

@@ -5,14 +5,14 @@
 
 package com.chiller3.rsaf.rclone
 
-import android.content.Context
 import android.util.Log
 import com.chiller3.rsaf.binding.rcbridge.RbError
 import com.chiller3.rsaf.binding.rcbridge.RbVfsOpt
 import com.chiller3.rsaf.binding.rcbridge.RbVfsOptList
 import com.chiller3.rsaf.binding.rcbridge.Rcbridge
 import com.chiller3.rsaf.extension.toException
-import java.io.File
+import org.json.JSONArray
+import kotlin.concurrent.read
 
 object VfsCache {
     data class SyncProgress(val uploading: Int)
@@ -23,27 +23,7 @@ object VfsCache {
 
     private val TAG = VfsCache::class.java.simpleName
 
-    private lateinit var appDataDir: File
-    private lateinit var dataDataDir: File
-    private lateinit var vfsCacheDir: File
-
     private val syncUploads = mutableMapOf<String, Int>()
-
-    fun init(context: Context) {
-        appDataDir = context.dataDir
-        dataDataDir = File("/data/data", context.packageName)
-        vfsCacheDir = normalizePath(File(context.filesDir, "rclone/vfs"))
-    }
-
-    private fun normalizePath(path: File): File {
-        // Can't use relativeToOrNull() because it can add `..` components.
-        return if (path.startsWith(dataDataDir)) {
-            val relPath = path.relativeTo(dataDataDir)
-            File(appDataDir, relPath.path)
-        } else {
-            path
-        }
-    }
 
     private fun normalizeRemote(s: String): String {
         return RcloneProvider.splitRemote(s).first.trimEnd(':')
@@ -133,49 +113,27 @@ object VfsCache {
         return vfsOptions
     }
 
-    fun initDirtyRemotes() {
-        val neededRemotes = hashSetOf<String>()
+    private fun recoverableRemotes() = JSONArray(Rcbridge.rbPerformanceRecoveryRemotes())
 
-        // Only scan remotes that have things in their cache. We don't need to do a recursive
-        // scan because rclone automatically removes empty cache directories.
-        //
-        // NOTE: This is imperfect when using aliases. Specifically with SFTP, the cache paths are
-        // normally relative to the home directory. However, if an alias specifies an absolute path,
-        // then the cache files are relative to the root directory. We have no way to know which is
-        // correct when resuming uploads. Since information about aliases is lost in the VFS cache
-        // directory structure, we always initialize the VFS for the underlying remote. Absolute
-        // file paths will be uploaded to the home directory instead.
-        for (remoteDir in vfsCacheDir.listFiles() ?: emptyArray()) {
-            if ((remoteDir.list()?.size ?: 0) > 0) {
-                neededRemotes.add(remoteDir.name)
+    fun hasRecoverableRemotes(): Boolean = recoverableRemotes().length() != 0
+
+    fun initDirtyRemotes() = PerformanceController.providerLock.read {
+        if (PerformanceController.options.paused) return@read
+        val remotes = recoverableRemotes()
+        if (remotes.length() == 0) return@read
+        val configs = RcloneRpc.remoteConfigs
+        for (i in 0 until remotes.length()) {
+            val remote = remotes.getString(i)
+            val config = configs[remote] ?: continue
+            try {
+                if (getVfsOptions(config.vfsOptionsOrDefault)["vfs_cache_mode"] == "off") continue
+                val error = RbError()
+                if (!Rcbridge.rbDocVfsInit("$remote:", error)) {
+                    Log.w(TAG, "Could not initialize a remote with pending uploads")
+                }
+            } catch (_: Exception) {
+                Log.w(TAG, "Could not recover a remote with pending uploads")
             }
         }
-
-        Log.d(TAG, "Initializing VFS for remotes: $neededRemotes")
-
-        for ((remote, config) in RcloneRpc.remoteConfigs) {
-            if (!neededRemotes.remove(remote)) {
-                continue
-            }
-
-            val vfsOptions = try {
-                getVfsOptions(config.vfsOptionsOrDefault)
-            } catch (e: Exception) {
-                Log.w(TAG, "Invalid VFS option overrides for remote: $remote", e)
-                continue
-            }
-            if (vfsOptions["vfs_cache_mode"] == "off") {
-                // The user will have to re-enable VFS caching to upload these.
-                continue
-            }
-
-            val error = RbError()
-            if (!Rcbridge.rbDocVfsInit("$remote:", error)) {
-                val e = error.toException("rbDocVfsInit")
-                Log.w(TAG, "Failed to initialize VFS for remote: $remote", e)
-            }
-        }
-
-        Log.d(TAG, "Uninitialized remotes: $neededRemotes")
     }
 }

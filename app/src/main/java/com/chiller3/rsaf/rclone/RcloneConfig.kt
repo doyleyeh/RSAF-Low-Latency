@@ -152,20 +152,22 @@ object RcloneConfig {
                 input.copyTo(out)
             }
 
-            synchronized(globalStateLock) {
-                try {
-                    setConfigLocked(tempConfig.toString(), password)
-                    loadLocked(true)
-                } catch (e: Exception) {
-                    // Restore prior configuration if import fails
-                    setDefaultConfigLocked()
-                    loadLocked(false)
-                    throw e
-                }
+            PerformanceController.ifConfigurationIdle {
+                synchronized(globalStateLock) {
+                    try {
+                        setConfigLocked(tempConfig.toString(), password)
+                        loadLocked(true)
+                    } catch (e: Exception) {
+                        // Restore prior configuration if import fails
+                        setDefaultConfigLocked()
+                        loadLocked(false)
+                        throw e
+                    }
 
-                // Otherwise, commit new config
-                setDefaultConfigLocked()
-                saveLocked()
+                    // Otherwise, commit new config
+                    setDefaultConfigLocked()
+                    saveLocked()
+                }
             }
         }
     }
@@ -202,6 +204,16 @@ object RcloneConfig {
 
         output.use {
             exportConfiguration(output, password)
+        }
+    }
+
+    fun createAndroidDrive(remote: String, account: String, folder: String) {
+        synchronized(globalStateLock) {
+            val error = RbError()
+            if (!Rcbridge.rbCreateAndroidDrive(remote, account, folder, error)) {
+                throw error.toException("createAndroidDrive")
+            }
+            notifyConfigChanged()
         }
     }
 

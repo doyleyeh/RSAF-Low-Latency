@@ -4,7 +4,7 @@ on:
     #branches:
     #  - ci
     tags:
-      - 'v*'
+      - 'v*-ll.*'
 jobs:
   create_release:
     name: Create Github release
@@ -25,11 +25,21 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Link the guides to the tagged source
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          base = os.environ["GITHUB_SERVER_URL"] + "/" + os.environ["GITHUB_REPOSITORY"] + "/blob/" + os.environ["GITHUB_SHA"] + "/"
+          template = Path("RELEASE.md").read_text(encoding="utf-8")
+          Path(os.environ["RUNNER_TEMP"], "release-notes.md").write_text(template.replace("](./", "](" + base), encoding="utf-8")
+          PY
+
       - name: Create release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           tag_name: v${{ steps.get_version.outputs.version }}
           name: Version ${{ steps.get_version.outputs.version }}
-          body_path: RELEASE.md
+          body_path: ${{ runner.temp }}/release-notes.md
           draft: true

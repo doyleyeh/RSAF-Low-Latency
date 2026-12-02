@@ -23,6 +23,7 @@ import android.os.HandlerThread
 import android.os.NetworkOnMainThreadException
 import android.os.ParcelFileDescriptor
 import android.os.Parcelable
+import android.os.SystemClock
 import android.os.ProxyFileDescriptorCallback
 import android.os.storage.StorageManager
 import android.provider.DocumentsContract
@@ -418,11 +419,27 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
     private fun waitUntilUploadsDone(documentId: String) {
         val path = splitComponents(documentId)
 
+        val deadline = SystemClock.elapsedRealtime() + 1_500
         synchronized(inUseTracker) {
             while (inUseTracker.contains(path)) {
+                val remaining = deadline - SystemClock.elapsedRealtime()
+                if (remaining <= 0) throw ErrnoException("File is still open for writing", OsConstants.EBUSY)
                 @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
-                (inUseTracker as Object).wait()
+                (inUseTracker as Object).wait(remaining)
             }
+        }
+    }
+
+    private inline fun commitDependentOperation(name: String, block: (RbError) -> Boolean) {
+        val deadline = SystemClock.elapsedRealtime() + 3_000
+        while (true) {
+            val error = RbError()
+            if (block(error)) return
+            if (error.code.toInt() != OsConstants.EBUSY || !PerformanceController.online ||
+                PerformanceController.options.paused || SystemClock.elapsedRealtime() >= deadline) {
+                throw error.toException(name)
+            }
+            Thread.sleep(150)
         }
     }
 
@@ -434,6 +451,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
 
     private fun notifyChildrenChanged(parentDocumentId: String) {
         debugLog("notifyChildrenChanged($parentDocumentId)")
+        ImagePrefetch.invalidate(parentDocumentId)
 
         val uri = DocumentsContract.buildChildDocumentsUri(
             BuildConfig.DOCUMENTS_AUTHORITY, parentDocumentId)
@@ -472,8 +490,9 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         }
 
         Rcbridge.rbInit()
+        Rcbridge.rbSetAndroidAccountTokens(AndroidDriveTokens(context))
         RcloneConfig.init(context)
-        VfsCache.init(context)
+        PerformanceController.init(context)
         updateRcloneVerbosity()
 
         context.registerReceiver(
@@ -498,6 +517,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
     }
 
     override fun shutdown() {
+        PerformanceController.shutdown()
         context!!.unregisterReceiver(trustStoreListener)
 
         prefs.unregisterListener(this)
@@ -528,7 +548,13 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
     /** Run [block] but only throw exceptions supported by [android.os.Parcel.writeException]. */
     private inline fun <R> withParcelableException(fnfOk: Boolean = true, block: () -> R): R {
         try {
-            return block()
+            val readLock = PerformanceController.providerLock.readLock()
+            readLock.lock()
+            try {
+                return block()
+            } finally {
+                readLock.unlock()
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Operation failed", e)
 
@@ -630,9 +656,19 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             ?: throw error.toException("rbDocListDir")
 
         return MatrixCursor(getDocumentProjection(projection), entries.size().toInt()).apply {
+            val pages = if (config.type == "drive" && config.performanceDisabled != true &&
+                entries.size() <= 4096 && PerformanceController.options.prefetchWindow > 0) {
+                mutableListOf<ImagePage>()
+            } else null
             for (i in 0 until entries.size()) {
-                addRowByDirEntry(newRow(), entries.get(i), config.thumbnailsOrDefault)
+                val entry = entries.get(i)
+                addRowByDirEntry(newRow(), entry, config.thumbnailsOrDefault)
+                if (OsConstants.S_ISREG(entry.mode.toInt())) {
+                    pages?.add(ImagePage(entry.name, entry.doc, entry.size))
+                }
             }
+            if (pages != null) ImagePrefetch.listed(android.os.Binder.getCallingUid(), parentDocumentId, pages)
+            else ImagePrefetch.invalidate(parentDocumentId)
 
             val uri = DocumentsContract.buildChildDocumentsUri(
                 BuildConfig.DOCUMENTS_AUTHORITY, parentDocumentId)
@@ -940,11 +976,10 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         val (parent, _) = splitPath(documentId)
         val (baseName, ext) = splitExt(displayName, documentIsDir(documentId))
         val base = Rcbridge.rbPathJoin(parent, baseName)
-        val error = RbError()
 
-        return retryUnique(base, ext, ConflictDetection.STAT) {
-            if (!Rcbridge.rbDocRename(documentId, it, error)) {
-                throw error.toException("rbDocRename")
+        return retryUnique(base, ext, ConflictDetection.STAT) { target ->
+            commitDependentOperation("rbDocRename") { error ->
+                Rcbridge.rbDocRename(documentId, target, error)
             }
         }.also {
             notifyChildrenChanged(parent)
@@ -1030,9 +1065,9 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         val (baseName, ext) = splitExt(fileName, documentIsDir(sourceDocumentId))
         val targetBaseDocumentId = Rcbridge.rbPathJoin(targetParentDocumentId, baseName)
 
-        return retryUnique(targetBaseDocumentId, ext, ConflictDetection.STAT) {
-            if (!Rcbridge.rbDocCopyOrMove(sourceDocumentId, it, copy, error)) {
-                throw error.toException("rbDocCopyOrMove")
+        return retryUnique(targetBaseDocumentId, ext, ConflictDetection.STAT) { target ->
+            commitDependentOperation("rbDocCopyOrMove") { mutationError ->
+                Rcbridge.rbDocCopyOrMove(sourceDocumentId, target, copy, mutationError)
             }
         }.also {
             notifyChildrenChanged(sourceParentDocumentId)
@@ -1081,13 +1116,17 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         private val handle: RbFile,
         private val isWrite: Boolean,
     ) : ProxyFileDescriptorCallback() {
+        private val callerUid = android.os.Binder.getCallingUid()
+        private var observedRead = false
+
         init {
             markUsed()
+            if (isWrite) UploadRecoveryJob.enqueue(context!!)
 
             val context = context!!
 
             if (Permissions.isInhibitingBatteryOpt(context)) {
-                context.startForegroundService(KeepAliveService.createIntent(context, +1, 0, false))
+                KeepAliveService.start(context, +1, 0)
             }
         }
 
@@ -1113,11 +1152,17 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             }
 
             val error = RbError()
-            val n = handle.readAt(data, size.toLong(), offset, error)
-            if (n < 0) {
-                throw error.toException("RbFile.readAt")
+            ImagePrefetch.beginRead(callerUid, documentId)
+            var first = false
+            try {
+                val n = handle.readAt(data, size.toLong(), offset, error)
+                if (n < 0) throw error.toException("RbFile.readAt")
+                first = !isWrite && !observedRead && n > 0 && offset == 0L
+                if (n > 0) observedRead = true
+                return n.toInt()
+            } finally {
+                ImagePrefetch.endRead(callerUid, documentId, first)
             }
-            return n.toInt()
         }
 
         override fun onWrite(offset: Long, size: Int, data: ByteArray): Int {
@@ -1174,7 +1219,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
 
                 if (Permissions.isInhibitingBatteryOpt(context)) {
                     // Mark this file as uploading instead of open.
-                    context.startForegroundService(KeepAliveService.createIntent(context, -1, +1, false))
+                    KeepAliveService.start(context, -1, +1)
                 }
             }
 
@@ -1196,6 +1241,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
 
             if (isWrite) {
                 VfsCache.syncUploadDecrement(remote)
+                UploadRecoveryJob.enqueue(context)
             }
 
             if (Permissions.isInhibitingBatteryOpt(context)) {
@@ -1205,9 +1251,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
                     Pair(-1, 0)
                 }
 
-                context.startForegroundService(
-                    KeepAliveService.createIntent(context, adjOpen, adjUploading, false),
-                )
+                KeepAliveService.start(context, adjOpen, adjUploading)
             }
 
             markUnused()

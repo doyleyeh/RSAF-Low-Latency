@@ -1,0 +1,21 @@
+diff --git a/backend/drive/drive.go b/backend/drive/drive.go
+index 2ae4688..09241bb 100644
+--- a/backend/drive/drive.go
++++ b/backend/drive/drive.go
+@@ -1301,7 +1301,16 @@ func getServiceAccountClient(ctx context.Context, opt *Options, credentialsData
+ 	return oauth2.NewClient(ctxWithSpecialClient, conf.TokenSource(ctxWithSpecialClient)), nil
+ }
+ 
++// AndroidAccountClient is supplied by RSAF when an Android account backs the remote.
++var AndroidAccountClient func(account string, base *http.Client) (*http.Client, error)
++
+ func createOAuthClient(ctx context.Context, opt *Options, name string, m configmap.Mapper) (*http.Client, error) {
++	if account, ok := m.Get("rsaf_android_account"); ok && account != "" {
++		if AndroidAccountClient == nil {
++			return nil, errors.New("this Drive remote requires its Android account authenticator")
++		}
++		return AndroidAccountClient(account, getClient(ctx, opt))
++	}
+ 	var oAuthClient *http.Client
+ 	var err error
+ 

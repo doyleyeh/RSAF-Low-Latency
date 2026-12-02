@@ -1,0 +1,1676 @@
+diff --git a/vfs/read_write.go b/vfs/read_write.go
+index 56b9c46..84e079f 100644
+--- a/vfs/read_write.go
++++ b/vfs/read_write.go
+@@ -8,6 +8,7 @@ import (
+ 
+ 	"github.com/rclone/rclone/fs"
+ 	"github.com/rclone/rclone/fs/log"
++	"github.com/rclone/rclone/lib/ranges"
+ 	"github.com/rclone/rclone/vfs/vfscache"
+ )
+ 
+@@ -16,6 +17,7 @@ import (
+ // It will be open to a temporary file which, when closed, will be
+ // transferred to the remote.
+ type RWFileHandle struct {
++	speculative bool // protected by mu
+ 	// read only variables
+ 	file  *File
+ 	d     *Dir
+@@ -59,6 +61,18 @@ func newRWFileHandle(d *Dir, f *File, flags int) (fh *RWFileHandle, err error) {
+ 		item:  item,
+ 	}
+ 
++	if !fh.readOnly() && d.vfs.Opt.SafeWriteback {
++		item.StartWriter()
++		opening := fh
++		defer func() {
++			if err != nil {
++				_ = item.EndWriter(false)
++				if opening.opened {
++					_ = item.Close(nil)
++				}
++			}
++		}()
++	}
+ 	// truncate immediately if O_TRUNC is set or O_CREATE is set and file doesn't exist
+ 	if !fh.readOnly() && (fh.flags&os.O_TRUNC != 0 || (fh.flags&os.O_CREATE != 0 && !exists)) {
+ 		err = fh.Truncate(0)
+@@ -164,8 +178,14 @@ func (fh *RWFileHandle) close() (err error) {
+ 
+ 	fh.closed = true
+ 	fh.updateSize()
++	if !fh.readOnly() && fh.d.vfs.Opt.SafeWriteback {
++		err = fh.item.EndWriter(true)
++	}
+ 	if fh.opened {
+-		err = fh.item.Close(fh.file.setObject)
++		closeErr := fh.item.Close(fh.file.setObject)
++		if err == nil {
++			err = closeErr
++		}
+ 		fh.opened = false
+ 	} else {
+ 		// apply any pending mod times if any
+@@ -268,12 +288,20 @@ func (fh *RWFileHandle) _readAt(b []byte, off int64, release bool) (n int, err e
+ 	if err = fh.openPending(); err != nil {
+ 		return n, err
+ 	}
++	measure := fh.d.vfs.Opt.SafeWriteback && !fh.speculative && len(b) > 0
++	var cached ranges.Ranges
++	if measure {
++		cached = fh.item.CachedRanges(off, int64(len(b)))
++	}
+ 	if release {
+ 		// Do the writing with fh.mu unlocked
+ 		fh.mu.Unlock()
+ 	}
+ 
+ 	n, err = fh.item.ReadAt(b, off)
++	if measure && n > 0 {
++		vfscache.RecordForegroundRead(cached, off, int64(n))
++	}
+ 
+ 	if release {
+ 		fh.mu.Lock()
+@@ -467,3 +495,6 @@ func (fh *RWFileHandle) Readdir(n int) ([]os.FileInfo, error) {
+ func (fh *RWFileHandle) Readdirnames(n int) (names []string, err error) {
+ 	return nil, ENOSYS
+ }
++
++// SetSpeculative excludes predictor reads from the foreground hit-ratio denominator.
++func (fh *RWFileHandle) SetSpeculative() { fh.mu.Lock(); fh.speculative = true; fh.mu.Unlock() }
+diff --git a/vfs/vfs.go b/vfs/vfs.go
+index 6c0cb7d..09d1a5b 100644
+--- a/vfs/vfs.go
++++ b/vfs/vfs.go
+@@ -1042,3 +1042,6 @@ func (vfs *VFS) isMetadataFile(name string) (rawName string, found bool) {
+ 	rawName, found = strings.CutSuffix(name, ext)
+ 	return rawName, found
+ }
++
++// DataCache exposes the existing cache for RSAF's safe eviction and upload controls.
++func (vfs *VFS) DataCache() *vfscache.Cache { return vfs.cache }
+diff --git a/vfs/vfscache/cache.go b/vfs/vfscache/cache.go
+index ca79f22..bdd2160 100644
+--- a/vfs/vfscache/cache.go
++++ b/vfs/vfscache/cache.go
+@@ -40,6 +40,7 @@ import (
+ 
+ // Cache opened files
+ type Cache struct {
++	replayMu sync.Mutex
+ 	// read only - no locking needed to read these
+ 	ctx        context.Context      // context for cache lifetime
+ 	fremote    fs.Fs                // fs for the remote we are caching
+@@ -550,6 +551,9 @@ func (c *Cache) reload(ctx context.Context) error {
+ 			if !found {
+ 				err := item.reload(ctx)
+ 				if err != nil {
++					item.mu.Lock()
++					item.needsReplay = true
++					item.mu.Unlock()
+ 					fs.Errorf(name, "vfs cache: failed to reload item: %v", err)
+ 				}
+ 			}
+diff --git a/vfs/vfscache/item.go b/vfs/vfscache/item.go
+index 66b0756..fef1983 100644
+--- a/vfs/vfscache/item.go
++++ b/vfs/vfscache/item.go
+@@ -55,6 +55,11 @@ import (
+ //
+ // The Info field is written to the backing store to store status
+ type Item struct {
++	writers     int // writable VFS descriptors, including descriptors awaiting first I/O
++	pins        int // SAF descriptors may be open before the first VFS read
++	needsReplay bool
++	editMu      sync.Mutex // serializes intent, payload, and range acknowledgments
++	recoveryErr error      // unknown cache state: keep both files and block modifications
+ 	// read only
+ 	c               *Cache                   // cache this is part of
+ 	mu              sync.Mutex               // protect the variables
+@@ -75,6 +80,12 @@ type Item struct {
+ 
+ // Info is persisted to backing store
+ type Info struct {
++	WriterOpen  bool          `json:",omitempty"`
++	BaseID      string        `json:",omitempty"`
++	CommitID    string        `json:",omitempty"`
++	Conflict    bool          `json:",omitempty"`
++	Editing     bool          `json:",omitempty"`
++	Issue       string        `json:",omitempty"`
+ 	ModTime     time.Time     // last time file was modified
+ 	ATime       time.Time     // last time file was accessed
+ 	Size        int64         // size of the file
+@@ -146,24 +157,28 @@ func newItem(c *Cache, name string) (item *Item) {
+ 	// check the cache file exists
+ 	osPath := c.toOSPath(name)
+ 	fi, statErr := os.Stat(osPath)
+-	if statErr != nil {
+-		if os.IsNotExist(statErr) {
+-			item._removeMeta("cache file doesn't exist")
+-		} else {
+-			item.remove(fmt.Sprintf("failed to stat cache file: %v", statErr))
+-		}
+-	}
+-
+-	// Try to load the metadata
+-	exists, err := item.load()
+-	if !exists {
+-		item._removeFile("metadata doesn't exist")
+-	} else if err != nil {
+-		item.remove(fmt.Sprintf("failed to load metadata: %v", err))
++	exists, metaErr := item.load()
++	switch {
++	case statErr != nil && !errors.Is(statErr, os.ErrNotExist):
++		item.recoveryErr = errors.New("unable to inspect cache data")
++	case metaErr != nil && exists:
++		item.recoveryErr = errors.New("invalid cache metadata")
++	case !exists && statErr == nil:
++		item.recoveryErr = errors.New("cache data missing metadata")
++	case exists && statErr != nil && item.info.Dirty:
++		item.recoveryErr = errors.New("pending cache data missing")
++	case c.opt.SafeWriteback && exists && statErr == nil && item.info.Size != fi.Size() && item.info.Dirty:
++		item.recoveryErr = errors.New("pending cache size differs from durable metadata")
++	case c.opt.SafeWriteback && exists && !item.info.ValidRanges():
++		item.recoveryErr = errors.New("invalid cache ranges")
++	case item.info.Editing || item.info.WriterOpen:
++		item.recoveryErr = errors.New("interrupted local write")
++	case exists && statErr != nil:
++		item._removeMeta("clean file no longer cached")
+ 	}
+ 
+ 	// Get size estimate (which is best we can do until Open() called)
+-	if statErr == nil {
++	if statErr == nil && item.recoveryErr == nil {
+ 		item.info.Size = fi.Size()
+ 	}
+ 	return item
+@@ -173,7 +188,7 @@ func newItem(c *Cache, name string) (item *Item) {
+ func (item *Item) inUse() bool {
+ 	item.mu.Lock()
+ 	defer item.mu.Unlock()
+-	return item.opens != 0 || item.info.Dirty
++	return item.opens != 0 || item.info.Dirty || item.recoveryErr != nil
+ }
+ 
+ // getDiskSize returns the size on disk (approximately) of the item
+@@ -200,7 +215,21 @@ func (item *Item) load() (exists bool, err error) {
+ 	}
+ 	defer fs.CheckClose(in, &err)
+ 	decoder := json.NewDecoder(in)
+-	err = decoder.Decode(&item.info)
++	type metadata Info
++	var decoded struct {
++		*metadata
++		Dirty *bool
++		Size  *int64
++	}
++	decoded.metadata = (*metadata)(&item.info)
++	err = decoder.Decode(&decoded)
++	if err == nil {
++		if decoded.Dirty == nil || decoded.Size == nil || *decoded.Size < 0 {
++			return true, errors.New("incomplete cache metadata")
++		}
++		item.info.Dirty = *decoded.Dirty
++		item.info.Size = *decoded.Size
++	}
+ 	if err != nil {
+ 		return true, fmt.Errorf("vfs cache item: corrupt metadata: %w", err)
+ 	}
+@@ -211,19 +240,7 @@ func (item *Item) load() (exists bool, err error) {
+ //
+ // call with the lock held
+ func (item *Item) _save() (err error) {
+-	osPathMeta := item.c.toOSPathMeta(item.name) // No locking in Cache
+-	out, err := os.Create(osPathMeta)
+-	if err != nil {
+-		return fmt.Errorf("vfs cache item: failed to write metadata: %w", err)
+-	}
+-	defer fs.CheckClose(out, &err)
+-	encoder := json.NewEncoder(out)
+-	encoder.SetIndent("", "\t")
+-	err = encoder.Encode(item.info)
+-	if err != nil {
+-		return fmt.Errorf("vfs cache item: failed to encode metadata: %w", err)
+-	}
+-	return nil
++	return writeAtomicInfo(item.c.toOSPathMeta(item.name), &item.info)
+ }
+ 
+ // truncate the item to the given size, creating it if necessary
+@@ -325,6 +342,8 @@ func (item *Item) _truncateToCurrentSize() (err error) {
+ // extended and the extended data will be filled with zeros. The
+ // object will be marked as dirty in this case also.
+ func (item *Item) Truncate(size int64) (err error) {
++	item.editMu.Lock()
++	defer item.editMu.Unlock()
+ 	item.preAccess()
+ 	defer item.postAccess()
+ 	item.mu.Lock()
+@@ -334,6 +353,10 @@ func (item *Item) Truncate(size int64) (err error) {
+ 		return errors.New("vfs cache item truncate: internal error: didn't Open file")
+ 	}
+ 
++	// Persist intent before altering the previous valid data.
++	if err := item.beginSafeEdit(size > 0); err != nil {
++		return err
++	}
+ 	// Read old size
+ 	oldSize, err := item._getSize()
+ 	if err != nil {
+@@ -363,8 +386,7 @@ func (item *Item) Truncate(size int64) (err error) {
+ 	if changed {
+ 		item._dirty()
+ 	}
+-
+-	return nil
++	return item.finishSafeEdit()
+ }
+ 
+ // _stat gets the current stat of the backing file
+@@ -440,6 +462,14 @@ func (item *Item) _dirty() {
+ 		item.mu.Lock()
+ 	}
+ 	if !item.info.Dirty {
++		if item.o != nil {
++			if id, ok := item.o.(fs.IDer); ok {
++				item.info.BaseID = id.ID()
++			}
++		}
++		item.info.CommitID = ""
++		item.info.Conflict = false
++		item.info.Issue = ""
+ 		item.info.Dirty = true
+ 		err := item._save()
+ 		if err != nil {
+@@ -461,7 +491,7 @@ func (item *Item) Dirty() {
+ func (item *Item) IsDirty() bool {
+ 	item.mu.Lock()
+ 	defer item.mu.Unlock()
+-	return item.info.Dirty
++	return item.info.Dirty || item.recoveryErr != nil
+ }
+ 
+ // Create the cache file and store the metadata on disk
+@@ -536,6 +566,9 @@ func (item *Item) open(o fs.Object) (err error) {
+ 
+ 	item.info.ATime = time.Now()
+ 
++	if item.recoveryErr != nil {
++		return item.recoveryErr
++	}
+ 	osPath, err := item.c.createItemDir(item.name) // No locking in Cache
+ 	if err != nil {
+ 		return fmt.Errorf("vfs cache item: createItemDir failed: %w", err)
+@@ -590,7 +623,9 @@ func (item *Item) open(o fs.Object) (err error) {
+ 
+ 	err = item._createFile(osPath)
+ 	if err != nil {
+-		item._remove("item.open failed on _createFile, remove cache data/metadata files")
++		if !item.info.Dirty {
++			item._remove("failed to open clean item")
++		}
+ 		item.fd = nil
+ 		item.opens--
+ 		return fmt.Errorf("vfs cache item: create cache file failed: %w", err)
+@@ -643,19 +678,29 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
+ 	// defer log.Trace(item.name, "item=%p", item)("err=%v", &err)
+ 
+ 	// Transfer the temp file to the remote
++	if item.recoveryErr != nil {
++		return item.recoveryErr
++	}
+ 	cacheObj, err := item.c.fcache.NewObject(ctx, item.name)
+-	if err != nil && err != fs.ErrorObjectNotFound {
++	if err != nil {
+ 		return fmt.Errorf("vfs cache: failed to find cache file: %w", err)
+ 	}
++	if cacheObj == nil {
++		return errors.New("missing pending payload")
++	}
+ 
+ 	// Object has disappeared if cacheObj == nil
+ 	if cacheObj != nil {
+ 		o, name := item.o, item.name
+ 		unlockMutexForCall(&item.mu, func() {
+-			o, err = operations.Copy(ctx, item.c.fremote, o, name, cacheObj)
++			if item.c.opt.SafeWriteback {
++				o, err = item.safeCommit(ctx, cacheObj)
++			} else {
++				o, err = operations.Copy(ctx, item.c.fremote, o, name, cacheObj)
++			}
+ 		})
+ 		if err != nil {
+-			if errors.Is(err, fs.ErrorCantUploadEmptyFiles) {
++			if !item.c.opt.SafeWriteback && errors.Is(err, fs.ErrorCantUploadEmptyFiles) {
+ 				fs.Errorf(name, "Writeback failed: %v", err)
+ 				return nil
+ 			}
+@@ -678,10 +723,18 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
+ 	}
+ 
+ 	// Show item is clean and is eligible for cache removal
++	previousIssue := item.info.Issue
+ 	item.info.Dirty = false
++	item.info.Issue = ""
+ 	err = item._save()
+ 	if err != nil {
+-		fs.Errorf(item.name, "vfs cache: failed to write metadata file: %v", err)
++		item.info.Dirty = true
++		item.info.Issue = previousIssue
++		return err
++	}
++
++	if item.c.opt.SafeWriteback {
++		RecordActivity("")
+ 	}
+ 
+ 	return nil
+@@ -814,8 +867,20 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error)
+ 	}
+ 
+ 	// save the metadata once more since it may be dirty
+-	// after the downloader
+-	checkErr(item._save())
++	// after the downloader. Only an observed successful last close seals a dataset for replay.
++	if item.c.opt.SafeWriteback && item.info.Dirty {
++		if err != nil || item.info.Editing || item.recoveryErr != nil {
++			return errors.New("unsealed local payload; recovery required")
++		}
++		item.info.WriterOpen = false
++		if err := item._save(); err != nil {
++			item.info.WriterOpen = true
++			item.recoveryErr = err
++			return err
++		}
++	} else {
++		checkErr(item._save())
++	}
+ 
+ 	// if the item hasn't been changed but has been completed then
+ 	// set the modtime from the object otherwise set it from the info
+@@ -860,12 +925,30 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error)
+ func (item *Item) reload(ctx context.Context) error {
+ 	item.mu.Lock()
+ 	dirty := item.info.Dirty
++	if item.recoveryErr != nil {
++		err := item.recoveryErr
++		item.mu.Unlock()
++		return err
++	}
+ 	item.mu.Unlock()
+ 	if !dirty {
+ 		return nil
+ 	}
+ 	// see if the object still exists
+-	obj, _ := item.c.fremote.NewObject(ctx, item.name)
++	var obj fs.Object
++	if item.c.opt.SafeWriteback && item.info.Rs.Present(ranges.Range{Pos: 0, Size: item.info.Size}) {
++		// A complete local payload can be queued offline. The uploader resolves the stable ID again.
++		obj = nil
++	} else {
++		var lookupErr error
++		obj, lookupErr = item.c.fremote.NewObject(ctx, item.name)
++		if lookupErr != nil && !errors.Is(lookupErr, fs.ErrorObjectNotFound) {
++			return lookupErr
++		}
++		if item.c.opt.SafeWriteback && (obj == nil || item.info.Fingerprint != fs.Fingerprint(ctx, obj, false)) {
++			return errors.New("base changed or missing while recovering partial data")
++		}
++	}
+ 	// open the file with the object (or nil)
+ 	err := item.Open(obj)
+ 	if err != nil {
+@@ -898,6 +981,14 @@ func (item *Item) reload(ctx context.Context) error {
+ //
+ // call with lock held
+ func (item *Item) _checkObject(o fs.Object) error {
++	if item.info.Dirty && item.c.opt.SafeWriteback {
++		// New remote metadata must never resize, truncate or fill a local edit against a different base.
++		if !item.info.Rs.Present(ranges.Range{Pos: 0, Size: item.info.Size}) && (o == nil || item.info.Fingerprint != fs.Fingerprint(item.c.ctx, o, false)) {
++			return errors.New("base changed while local ranges are incomplete")
++		}
++		item.o = o
++		return nil
++	}
+ 	if o == nil {
+ 		if item.info.Fingerprint != "" {
+ 			// no remote object && local object
+@@ -986,6 +1077,9 @@ func (item *Item) _removeMeta(reason string) {
+ //
+ // call with lock held
+ func (item *Item) _remove(reason string) (wasWriting bool) {
++	if item.recoveryErr != nil {
++		return false
++	}
+ 	// Cancel writeback, if any
+ 	item.mu.Unlock()
+ 	wasWriting = item.c.writeback.Remove(item.writeBackID)
+@@ -1015,7 +1109,7 @@ func (item *Item) RemoveNotInUse(maxAge time.Duration, emptyOnly bool) (removed
+ 	spaceFreed = 0
+ 	removed = false
+ 
+-	if item.opens != 0 || item.info.Dirty || item.graceTimer != nil {
++	if item.pins > 0 || item.opens != 0 || item.info.Dirty || item.graceTimer != nil || item.recoveryErr != nil || item.pendingAccesses > 0 || (item.c.opt.SafeWriteback && item.info.Fingerprint == "" && item.info.Size > 0 && item._exists()) {
+ 		return
+ 	}
+ 
+@@ -1053,6 +1147,9 @@ func (item *Item) Reset() (rr ResetResult, spaceFreed int64, err error) {
+ 	// The item is not being used now.  Just remove it instead of resetting it.
+ 	// Items in their grace period are treated as in-use; the cache
+ 	// cleaner will pick them up on the next pass.
++	if item.recoveryErr != nil || item.pins > 0 || (item.c.opt.SafeWriteback && item.opens != 0) || (item.c.opt.SafeWriteback && item.info.Fingerprint == "" && item.info.Size > 0 && item._exists()) {
++		return SkippedPendingAccess, 0, nil
++	}
+ 	if item.opens == 0 && !item.info.Dirty && item.graceTimer == nil {
+ 		spaceFreed = item.info.Rs.Size()
+ 		if item._remove("Removing old cache file not in use") {
+@@ -1429,6 +1526,8 @@ func (item *Item) readAt(b []byte, off int64) (n int, err error) {
+ 
+ // WriteAt bytes to the file at off
+ func (item *Item) WriteAt(b []byte, off int64) (n int, err error) {
++	item.editMu.Lock()
++	defer item.editMu.Unlock()
+ 	item.preAccess()
+ 	defer item.postAccess()
+ 	item.mu.Lock()
+@@ -1436,6 +1535,15 @@ func (item *Item) WriteAt(b []byte, off int64) (n int, err error) {
+ 		item.mu.Unlock()
+ 		return 0, errors.New("vfs cache item WriteAt: internal error: didn't Open file")
+ 	}
++	if err := item.beginSafeEdit(true); err != nil {
++		item.mu.Unlock()
++		return 0, err
++	}
++	if err := item.reserveForWrite(off, len(b)); err != nil {
++		item.recoveryErr = err
++		item.mu.Unlock()
++		return 0, err
++	}
+ 	item.mu.Unlock()
+ 	// Do the writing with Item.mu unlocked
+ 	n, err = item.fd.WriteAt(b, off)
+@@ -1459,6 +1567,14 @@ func (item *Item) WriteAt(b []byte, off int64) (n int, err error) {
+ 	if end > item.info.Size {
+ 		item.info.Size = end
+ 	}
++	if err != nil && item.c.opt.SafeWriteback {
++		item.recoveryErr = errors.New("incomplete local write")
++		item.mu.Unlock()
++		return n, err
++	}
++	if syncErr := item.finishSafeEdit(); syncErr != nil {
++		err = syncErr
++	}
+ 	item.mu.Unlock()
+ 	return n, err
+ }
+diff --git a/vfs/vfscache/safe_control.go b/vfs/vfscache/safe_control.go
+new file mode 100644
+index 0000000..0610b5d
+--- /dev/null
++++ b/vfs/vfscache/safe_control.go
+@@ -0,0 +1,272 @@
++package vfscache
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"github.com/rclone/rclone/fs/config"
++	"github.com/rclone/rclone/lib/ranges"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"time"
++)
++
++type EntryState struct {
++	Name        string
++	Bytes, Size int64
++	Access      time.Time
++	Dirty, Busy bool
++	Issue       string
++}
++
++func (c *Cache) Entries() []EntryState {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	out := make([]EntryState, 0, len(c.item))
++	for name, item := range c.item {
++		item.mu.Lock()
++		st := EntryState{Name: name, Bytes: item.info.Rs.Size(), Size: item.info.Size, Access: item.info.ATime,
++			Dirty: item.info.Dirty, Busy: item.pins > 0 || item.opens > 0 || item.pendingAccesses > 0 || item.graceTimer != nil, Issue: item.info.Issue}
++		if item.needsReplay {
++			st.Issue = "recovery-pending"
++		}
++		if item.recoveryErr != nil {
++			st.Issue = "recovery-required"
++			if file, err := os.Stat(c.toOSPath(name)); err == nil {
++				st.Bytes = file.Size()
++			}
++		}
++		out = append(out, st)
++		item.mu.Unlock()
++	}
++	return out
++}
++
++func (c *Cache) Protected(name string) bool {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	for key, item := range c.item {
++		if name == "" || key == name || strings.HasPrefix(key, name+"/") {
++			item.mu.Lock()
++			busy := item.pins > 0 || item.opens > 0 || item.info.Dirty || item.recoveryErr != nil
++			item.mu.Unlock()
++			if busy {
++				return true
++			}
++		}
++	}
++	return false
++}
++
++func (c *Cache) EvictClean(name string) int64 {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	item := c.item[name]
++	if item == nil {
++		return 0
++	}
++	removed, bytes := item.RemoveNotInUse(0, false)
++	if !removed {
++		return 0
++	}
++	delete(c.item, name)
++	c.used -= bytes
++	return bytes
++}
++
++func (c *Cache) PauseBackground(paused bool) { c.writeback.SetPaused(paused) }
++func (c *Cache) Completed() int64            { return c.writeback.Completed() }
++func (c *Cache) RetryPending()               { c.writeback.Retry(); c.RetryRecovery() }
++func (c *Cache) RetryRecovery() {
++	if !c.replayMu.TryLock() {
++		return
++	}
++	go func() {
++		defer c.replayMu.Unlock()
++		c.mu.Lock()
++		var items []*Item
++		for _, i := range c.item {
++			i.mu.Lock()
++			if i.needsReplay && i.recoveryErr == nil && i.opens == 0 {
++				items = append(items, i)
++			}
++			i.mu.Unlock()
++		}
++		c.mu.Unlock()
++		for _, i := range items {
++			if c.ctx.Err() != nil {
++				return
++			}
++			err := i.reload(c.ctx)
++			i.mu.Lock()
++			i.needsReplay = err != nil
++			i.mu.Unlock()
++		}
++	}()
++}
++
++func (c *Cache) DataRoot() string { return c.root }
++func (c *Cache) Nudge(name string) {
++	for _, item := range c.writeback.Queue() {
++		if !item.Uploading && (item.Name == name || strings.HasPrefix(item.Name, name+"/")) {
++			_ = c.writeback.SetExpiry(item.ID, time.Now(), 0)
++		}
++	}
++}
++
++// Device-wide upload slots across independent VFS instances. Configuration changes wake waiters.
++var transferGate = struct {
++	sync.Mutex
++	active, limit int
++	blocked       bool
++	changed       chan struct{}
++}{limit: 2, changed: make(chan struct{})}
++
++func SetTransferLimit(n int, blocked bool) {
++	transferGate.Lock()
++	defer transferGate.Unlock()
++	transferGate.limit = max(1, n)
++	transferGate.blocked = blocked
++	close(transferGate.changed)
++	transferGate.changed = make(chan struct{})
++}
++func acquireTransfer(ctx context.Context) (func(), error) {
++	for {
++		transferGate.Lock()
++		if transferGate.blocked {
++			transferGate.Unlock()
++			return nil, context.Canceled
++		}
++		if transferGate.active < transferGate.limit {
++			transferGate.active++
++			transferGate.Unlock()
++			return func() {
++				transferGate.Lock()
++				transferGate.active--
++				close(transferGate.changed)
++				transferGate.changed = make(chan struct{})
++				transferGate.Unlock()
++			}, nil
++		}
++		ch := transferGate.changed
++		transferGate.Unlock()
++		select {
++		case <-ch:
++		case <-ctx.Done():
++			return nil, ctx.Err()
++		}
++	}
++}
++
++// Pin protects a lazy-open descriptor until the SAF release callback has finished.
++func (c *Cache) Pin(name string) func() {
++	c.mu.Lock()
++	item, _ := c._get(clean(name))
++	item.mu.Lock()
++	item.pins++
++	item.mu.Unlock()
++	c.mu.Unlock()
++	return func() { item.mu.Lock(); item.pins--; item.mu.Unlock() }
++}
++
++// Stores only aggregate completion and bounded failure classes in app-private storage.
++type Activity struct {
++	Completed int
++	Failures  []string
++}
++
++var activityMu sync.Mutex
++var activityFile string
++var activity Activity
++
++func readActivity() {
++	p := filepath.Join(config.GetCacheDir(), "rsaf-activity.json")
++	if activityFile != p {
++		activityFile = p
++		activity = Activity{}
++		if data, err := os.ReadFile(p); err == nil {
++			_ = json.Unmarshal(data, &activity)
++		}
++	}
++}
++func RecordActivity(category string) {
++	activityMu.Lock()
++	defer activityMu.Unlock()
++	readActivity()
++	if category == "" {
++		activity.Completed++
++	} else {
++		activity.Failures = append([]string{category}, activity.Failures...)
++		if len(activity.Failures) > 12 {
++			activity.Failures = activity.Failures[:12]
++		}
++	}
++	_ = writeAtomicInfo(activityFile, activity)
++}
++func RecentActivity() Activity {
++	activityMu.Lock()
++	defer activityMu.Unlock()
++	readActivity()
++	return Activity{Completed: activity.Completed, Failures: append([]string{}, activity.Failures...)}
++}
++
++// A reader that outlives the final writer must not turn a sealed edit into an ambiguous
++// recovery after a process kill. Last-close remains a fallback for legacy cache clients.
++func (item *Item) StartWriter() { item.mu.Lock(); item.writers++; item.mu.Unlock() }
++func (item *Item) EndWriter(seal bool) error {
++	item.mu.Lock()
++	defer item.mu.Unlock()
++	item.writers--
++	if !seal || item.writers > 0 || !item.info.WriterOpen {
++		return nil
++	}
++	if item.recoveryErr != nil {
++		return item.recoveryErr
++	}
++	if item.info.Editing {
++		return errors.New("local write is incomplete")
++	}
++	if item.fd != nil {
++		if err := item.fd.Sync(); err != nil {
++			item.recoveryErr = err
++			return err
++		}
++	}
++	item.info.WriterOpen = false
++	if err := item._save(); err != nil {
++		item.info.WriterOpen = true
++		item.recoveryErr = err
++		return err
++	}
++	return nil
++}
++
++func (item *Item) CachedRanges(off, size int64) ranges.Ranges {
++	item.mu.Lock()
++	defer item.mu.Unlock()
++	return item.info.Rs.Intersection(ranges.Range{Pos: off, Size: size})
++}
++
++var foreground struct {
++	sync.Mutex
++	hit, total int64
++}
++
++func RecordForegroundRead(before ranges.Ranges, off, n int64) {
++	if n <= 0 {
++		return
++	}
++	// Clip to delivered bytes so an EOF-short read can't inflate either counter.
++	hit := before.Intersection(ranges.Range{Pos: off, Size: n}).Size()
++	foreground.Lock()
++	foreground.hit += hit
++	foreground.total += n
++	foreground.Unlock()
++}
++func ForegroundReadTotals() (hit, total int64) {
++	foreground.Lock()
++	defer foreground.Unlock()
++	return foreground.hit, foreground.total
++}
+diff --git a/vfs/vfscache/safe_write.go b/vfs/vfscache/safe_write.go
+new file mode 100644
+index 0000000..45c141b
+--- /dev/null
++++ b/vfs/vfscache/safe_write.go
+@@ -0,0 +1,373 @@
++package vfscache
++
++import (
++	"context"
++	"crypto/md5"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"github.com/rclone/rclone/lib/diskusage"
++	"github.com/rclone/rclone/lib/ranges"
++	"golang.org/x/oauth2"
++	"google.golang.org/api/googleapi"
++	"io"
++	"os"
++	"path"
++	"path/filepath"
++	"runtime"
++	"strings"
++	"syscall"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fs/config"
++	"github.com/rclone/rclone/fs/hash"
++)
++
++// A separate transaction directory keeps crash leftovers out of the recursive VFS cache loader.
++func writeAtomicInfo(filename string, info any) (err error) {
++	root := config.GetCacheDir()
++	tmpDir := filepath.Join(root, "rsaf-metadata-tmp")
++	if err = os.MkdirAll(tmpDir, 0700); err != nil {
++		return err
++	}
++	temp, err := os.CreateTemp(tmpDir, "meta-")
++	if err != nil {
++		return err
++	}
++	defer os.Remove(temp.Name())
++	err = json.NewEncoder(temp).Encode(info)
++	if err == nil {
++		err = temp.Sync()
++	}
++	closeErr := temp.Close()
++	if err != nil {
++		return err
++	}
++	if closeErr != nil {
++		return closeErr
++	}
++	_, previous := os.Stat(filename)
++	if err = os.Rename(temp.Name(), filename); err != nil {
++		return err
++	}
++	dir := filepath.Dir(filename)
++	if previous == nil {
++		root = dir
++	}
++	return syncParents(dir, root)
++}
++
++func syncParents(dir, root string) error {
++	if runtime.GOOS == "windows" {
++		return nil
++	} // Android supports directory fsync.
++	for {
++		f, err := os.Open(dir)
++		if err != nil {
++			return err
++		}
++		err = f.Sync()
++		_ = f.Close()
++		if err != nil {
++			return err
++		}
++		if dir == root || filepath.Dir(dir) == dir {
++			return nil
++		}
++		dir = filepath.Dir(dir)
++	}
++}
++
++// Persist a write intent before modifying cached bytes. A torn operation is retained for recovery.
++func (item *Item) beginSafeEdit(preserveBase bool) error {
++	if !item.c.opt.SafeWriteback {
++		return nil
++	}
++	if item.recoveryErr != nil {
++		return item.recoveryErr
++	}
++	if item.info.Issue == "conflict-copy" {
++		return errSavedConflict
++	}
++	if preserveBase && !item.info.Dirty && item.o != nil {
++		// A random edit needs the exact original bytes. Retain the full verified base once
++		// so recovery cannot fill sparse holes from an externally replaced revision.
++		size := item.o.Size()
++		if size < 0 {
++			return errors.New("unverifiable base size")
++		}
++		if err := item._ensure(0, size); err != nil {
++			return err
++		}
++		hashValue, err := item.o.Hash(item.c.ctx, hash.MD5)
++		if err != nil {
++			return err
++		}
++		h := md5.New()
++		if _, err = io.Copy(h, io.NewSectionReader(item.fd, 0, size)); err != nil {
++			return err
++		}
++		if hashValue == "" || !strings.EqualFold(hashValue, hex.EncodeToString(h.Sum(nil))) {
++			return errors.New("base integrity check failed")
++		}
++	}
++	if !item.modified && item.info.Dirty && item.info.CommitID != "" {
++		// A previous ambiguous create may already exist. Reconcile before changing its bytes.
++		return errors.New("commit acknowledgment outstanding; retry before editing")
++	}
++	if !item.info.Dirty {
++		if err := syncParents(filepath.Dir(item.c.toOSPath(item.name)), config.GetCacheDir()); err != nil {
++			return err
++		}
++	}
++	item.info.Editing = true
++	item.info.WriterOpen = true
++	item._dirty()
++	return item._save()
++}
++
++func (item *Item) finishSafeEdit() error {
++	if !item.c.opt.SafeWriteback {
++		return nil
++	}
++	if err := item.fd.Sync(); err != nil {
++		item.recoveryErr = err
++		return err
++	}
++	item.info.Editing = false
++	if err := item._save(); err != nil {
++		item.info.Editing = true
++		item.recoveryErr = err
++		return err
++	}
++	return nil
++}
++
++type safeBackend interface {
++	SafeReserveID(context.Context) (string, error)
++	SafeByID(context.Context, string, string) (fs.Object, error)
++	SafeCreate(context.Context, string, string, fs.Object) (fs.Object, error)
++	SafeReplace(context.Context, string, string, fs.Object, string) (fs.Object, bool, error)
++}
++
++var errSavedConflict = errors.New("conflict copy verified; original preserved")
++
++func conflictName(name, id string) string {
++	digest := sha256.Sum256([]byte(id))
++	ext := path.Ext(name)
++	return strings.TrimSuffix(name, ext) + " (conflict " + hex.EncodeToString(digest[:6]) + ")" + ext
++}
++
++func matchingPayload(ctx context.Context, obj fs.Object, size int64, sum string) bool {
++	if obj == nil || obj.Size() != size || sum == "" {
++		return false
++	}
++	remoteSum, err := obj.Hash(ctx, hash.MD5)
++	return err == nil && strings.EqualFold(remoteSum, sum)
++}
++
++// Called without the item lock. Reopening a writer cancels and joins its previous upload.
++func (item *Item) safeCommit(ctx context.Context, payload fs.Object) (result fs.Object, resultErr error) {
++	release, err := acquireTransfer(ctx)
++	if err != nil {
++		return nil, err
++	}
++	defer release()
++	defer func() {
++		if resultErr == nil || errors.Is(resultErr, errSavedConflict) || errors.Is(resultErr, context.Canceled) {
++			return
++		}
++		item.mu.Lock()
++		defer item.mu.Unlock()
++		// A transient lookup or verification error must not change a verified conflict
++		// into an ordinary upload on the next retry.
++		if item.info.Issue == "conflict-copy" {
++			return
++		}
++		var ge *googleapi.Error
++		category := "network-or-verification"
++		var authErr *oauth2.RetrieveError
++		if errors.As(resultErr, &authErr) {
++			category = "authentication"
++		}
++		if errors.As(resultErr, &ge) {
++			switch ge.Code {
++			case 401:
++				category = "authentication"
++			case 403:
++				category = "permission-or-quota"
++				for _, entry := range ge.Errors {
++					switch entry.Reason {
++					case "storageQuotaExceeded", "quotaExceeded", "dailyLimitExceeded":
++						category = "quota"
++					case "rateLimitExceeded", "userRateLimitExceeded":
++						category = "rate-limit"
++					case "authError":
++						category = "authentication"
++					}
++				}
++			case 429:
++				category = "rate-limit"
++			case 507:
++				category = "quota"
++			}
++		}
++		var classified interface{ SafetyIssue() string }
++		if errors.As(resultErr, &classified) {
++			category = classified.SafetyIssue()
++		}
++		if item.info.Issue != category {
++			RecordActivity(category)
++			item.info.Issue = category
++			_ = item._save()
++		}
++	}()
++	item.mu.Lock()
++	complete := !item.info.Editing && !item.info.WriterOpen && item.info.ValidRanges() && payload.Size() == item.info.Size && (item.info.Size == 0 || item.info.Rs.Present(ranges.Range{Pos: 0, Size: item.info.Size}))
++	item.mu.Unlock()
++	if !complete {
++		return nil, errors.New("partial payload held for recovery")
++	}
++
++	backend, ok := item.c.fremote.(safeBackend)
++	if !ok {
++		return nil, errors.New("verified write-back unavailable for backend")
++	}
++	item.mu.Lock()
++	base, id, name, fingerprint, conflict, issue := item.info.BaseID, item.info.CommitID, item.name, item.info.Fingerprint, item.info.Conflict, item.info.Issue
++	item.mu.Unlock()
++	sum, err := payload.Hash(ctx, hash.MD5)
++	if err != nil {
++		return nil, err
++	}
++	if sum == "" {
++		return nil, errors.New("local checksum unavailable")
++	}
++	verify := func(o fs.Object) bool { return matchingPayload(ctx, o, payload.Size(), sum) }
++
++	if issue == "conflict-copy" {
++		// Reconciliation is read-only. An independent client can put the intended
++		// bytes at the canonical path, keeping the sibling and local copy intact.
++		current, err := item.c.fremote.NewObject(ctx, name)
++		if errors.Is(err, fs.ErrorObjectNotFound) {
++			return nil, errSavedConflict
++		}
++		if err != nil {
++			return nil, err
++		}
++		currentID, ok := current.(fs.IDer)
++		if !ok || currentID.ID() == "" {
++			return nil, errSavedConflict
++		}
++		// SafeByID gets fresh Drive metadata and checks its name and actual parent.
++		fresh, err := backend.SafeByID(ctx, currentID.ID(), name)
++		if err != nil {
++			return nil, err
++		}
++		if !verify(fresh) {
++			return nil, errSavedConflict
++		}
++		return fresh, nil
++	}
++	if id == "" {
++		current, err := item.c.fremote.NewObject(ctx, name)
++		if err != nil && !errors.Is(err, fs.ErrorObjectNotFound) {
++			return nil, err
++		}
++		if current != nil && verify(current) {
++			return current, nil
++		}
++		if base != "" && current != nil {
++			if currentID, ok := current.(fs.IDer); ok && currentID.ID() == base {
++				updated, supported, err := backend.SafeReplace(ctx, base, name, payload, fingerprint)
++				if err != nil {
++					return nil, err
++				}
++				if supported {
++					if !verify(updated) {
++						return nil, errors.New("remote checksum differs after update")
++					}
++					return updated, nil
++				}
++			}
++		}
++		conflict = current != nil || base != "" || fingerprint != ""
++		id, err = backend.SafeReserveID(ctx)
++		if err != nil {
++			return nil, err
++		}
++		item.mu.Lock()
++		item.info.CommitID, item.info.Conflict = id, conflict
++		err = item._save()
++		item.mu.Unlock()
++		if err != nil {
++			return nil, err
++		}
++	}
++	target := name
++	if conflict {
++		target = conflictName(name, id)
++	}
++	remote, err := backend.SafeByID(ctx, id, target)
++	if errors.Is(err, fs.ErrorObjectNotFound) {
++		remote, err = backend.SafeCreate(ctx, id, target, payload)
++	}
++	if err != nil {
++		return nil, err
++	}
++	if !verify(remote) {
++		return nil, fmt.Errorf("unable to verify Drive commit")
++	}
++	if conflict {
++		item.mu.Lock()
++		RecordActivity("conflict-copy")
++		item.info.Issue = "conflict-copy"
++		err = item._save()
++		item.mu.Unlock()
++		if err != nil {
++			return nil, err
++		}
++		return nil, errSavedConflict
++	}
++	return remote, nil
++}
++
++// Keep the user's device reserve available for other apps and for write-back metadata.
++func (item *Item) reserveForWrite(off int64, n int) error {
++	reserve := item.c.opt.CacheMinFreeSpace
++	if !item.c.opt.SafeWriteback || reserve <= 0 || n == 0 || item.info.Rs.Present(ranges.Range{Pos: off, Size: int64(n)}) {
++		return nil
++	}
++	du, err := diskusage.New(config.GetCacheDir())
++	if err == diskusage.ErrUnsupported {
++		return nil
++	}
++	if err != nil {
++		return err
++	}
++	if du.Available >= uint64(reserve) && du.Available-uint64(reserve) >= uint64(n) {
++		return nil
++	}
++	select {
++	case item.c.kick <- struct{}{}:
++	default:
++	}
++	return syscall.ENOSPC
++}
++
++// Only non-overlapping valid byte ranges can establish a complete recoverable file.
++func (info Info) ValidRanges() bool {
++	if info.Size < 0 {
++		return false
++	}
++	var end int64
++	for _, r := range info.Rs {
++		if r.Pos < end || r.Pos < 0 || r.Size <= 0 || r.Pos > info.Size || r.Size > info.Size-r.Pos {
++			return false
++		}
++		end = r.Pos + r.Size
++	}
++	return true
++}
+diff --git a/vfs/vfscache/safe_write_test.go b/vfs/vfscache/safe_write_test.go
+new file mode 100644
+index 0000000..8d1fe61
+--- /dev/null
++++ b/vfs/vfscache/safe_write_test.go
+@@ -0,0 +1,369 @@
++package vfscache
++
++import (
++	"context"
++	"errors"
++	"io"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fs/config"
++	"github.com/rclone/rclone/fstest"
++	"github.com/rclone/rclone/lib/ranges"
++	"github.com/stretchr/testify/require"
++)
++
++func TestRetainUncertainCache(t *testing.T) {
++	_, c := newSafetyCache(t)
++	for _, name := range []string{"missing", "truncated", "empty-json"} {
++		p := c.toOSPath(name)
++		require.NoError(t, os.WriteFile(p, []byte("only copy"), 0600))
++		meta := c.toOSPathMeta(name)
++		switch name {
++		case "truncated":
++			require.NoError(t, os.WriteFile(meta, []byte("{"), 0600))
++		case "empty-json":
++			require.NoError(t, os.WriteFile(meta, []byte("{}"), 0600))
++		}
++		i := c.Item(name)
++		require.Error(t, i.Open(nil))
++		require.True(t, c.Protected(name))
++		require.Zero(t, c.EvictClean(name))
++		data, err := os.ReadFile(p)
++		require.NoError(t, err)
++		require.Equal(t, "only copy", string(data))
++	}
++}
++
++func TestAtomicWriteRangesAndInterruptedEdit(t *testing.T) {
++	_, c := newSafetyCache(t)
++	c.opt.SafeWriteback = true
++	item := c.Item("payload")
++	require.NoError(t, item.Open(nil))
++	n, err := item.WriteAt([]byte("abcd"), 0)
++	require.NoError(t, err)
++	require.Equal(t, 4, n)
++	n, err = item.WriteAt([]byte("xy"), 8)
++	require.NoError(t, err)
++	require.Equal(t, 2, n)
++	recovered := newItem(c, "payload")
++	require.Error(t, recovered.recoveryErr)
++	require.True(t, recovered.info.Dirty)
++	require.True(t, recovered.info.Rs.Present(ranges.Range{Pos: 0, Size: 10}))
++	require.EqualValues(t, 10, recovered.info.Size)
++	item.mu.Lock()
++	require.NoError(t, item.beginSafeEdit(true))
++	item.mu.Unlock()
++	held := newItem(c, "payload")
++	require.Error(t, held.recoveryErr)
++	require.Zero(t, c.EvictClean("payload"))
++	item.mu.Lock()
++	require.NoError(t, item.finishSafeEdit())
++	item.mu.Unlock()
++	require.NoError(t, item.fd.Close())
++}
++
++type replayBackend struct {
++	fs.Fs
++	ids                  map[string]string
++	starts, reservations int
++	loseAck              bool
++}
++
++type replayObjectID struct {
++	fs.Object
++	id string
++}
++
++func (o replayObjectID) ID() string { return o.id }
++
++func (f *replayBackend) NewObject(ctx context.Context, name string) (fs.Object, error) {
++	o, err := f.Fs.NewObject(ctx, name)
++	if err != nil {
++		return nil, err
++	}
++	for id, n := range f.ids {
++		if n == name {
++			return replayObjectID{o, id}, nil
++		}
++	}
++	return o, nil
++}
++
++func (f *replayBackend) SafeReserveID(context.Context) (string, error) {
++	f.reservations++
++	return "opaque-reserved-id", nil
++}
++func (f *replayBackend) SafeByID(ctx context.Context, id, name string) (fs.Object, error) {
++	dest, ok := f.ids[id]
++	if !ok {
++		return nil, fs.ErrorObjectNotFound
++	}
++	if dest != name {
++		return nil, errors.New("object was moved; do not mark committed")
++	}
++	return f.Fs.NewObject(ctx, dest)
++}
++func (f *replayBackend) SafeCreate(ctx context.Context, id, name string, src fs.Object) (fs.Object, error) {
++	f.starts++
++	in, err := src.Open(ctx)
++	if err != nil {
++		return nil, err
++	}
++	defer in.Close()
++	dst, err := f.Fs.Put(ctx, in, namedObject{src, name})
++	if err != nil {
++		return nil, err
++	}
++	f.ids[id] = name
++	if f.loseAck {
++		f.loseAck = false
++		return nil, io.ErrUnexpectedEOF
++	}
++	return dst, nil
++}
++
++type namedObject struct {
++	fs.Object
++	name string
++}
++
++func (n namedObject) Remote() string { return n.name }
++func (f *replayBackend) SafeReplace(context.Context, string, string, fs.Object, string) (fs.Object, bool, error) {
++	return nil, false, nil
++}
++func TestRecoverAmbiguousDriveCommit(t *testing.T) {
++	_, c := newSafetyCache(t)
++	f := &replayBackend{Fs: c.fremote, ids: map[string]string{}, loseAck: true}
++	c.fremote = f
++	c.opt.SafeWriteback = true
++	i := c.Item("new.bin")
++	itemWrite(t, i, "payload")
++	c.writeback.SetPaused(true)
++	c.opt.WriteBack = 1 << 50
++	require.NoError(t, i.Close(nil))
++	src, err := c.fcache.NewObject(context.Background(), "new.bin")
++	require.NoError(t, err)
++	_, err = i.safeCommit(context.Background(), src)
++	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
++	recovered := newItem(c, "new.bin")
++	require.Equal(t, "opaque-reserved-id", recovered.info.CommitID)
++	o, err := recovered.safeCommit(context.Background(), src)
++	require.NoError(t, err)
++	require.EqualValues(t, 7, o.Size())
++	require.Equal(t, 1, f.reservations)
++	require.Equal(t, 1, f.starts)
++
++}
++func TestBlockedConflictKeepsBothCopies(t *testing.T) {
++	r, c := newSafetyCache(t)
++	r.WriteObject(context.Background(), "same.bin", "external-bytes", time.Now())
++	f := &replayBackend{Fs: c.fremote, ids: map[string]string{}}
++	c.fremote = f
++	c.opt.SafeWriteback = true
++	i := c.Item("same.bin")
++	itemWrite(t, i, "changed")
++	c.writeback.SetPaused(true)
++	c.opt.WriteBack = 1 << 50
++	require.NoError(t, i.Close(nil))
++	src, err := c.fcache.NewObject(context.Background(), "same.bin")
++	require.NoError(t, err)
++	_, err = i.safeCommit(context.Background(), src)
++	require.True(t, errors.Is(err, errSavedConflict))
++	_, err = i.safeCommit(context.Background(), src)
++	require.ErrorIs(t, err, errSavedConflict)
++	require.Equal(t, 1, f.starts)
++	require.Equal(t, "conflict-copy", i.info.Issue)
++	original, err := f.Fs.NewObject(context.Background(), "same.bin")
++	require.NoError(t, err)
++	require.EqualValues(t, len("external-bytes"), original.Size())
++	conflict := f.ids[i.info.CommitID]
++	require.NotEqual(t, "same.bin", filepath.Base(conflict))
++	require.EqualValues(t, 0, c.EvictClean("same.bin"))
++
++}
++
++func TestVerifiedConflictReconcilesOnlyIdenticalCanonicalFile(t *testing.T) {
++	r, c := newSafetyCache(t)
++	ctx := context.Background()
++	const name = "page.bin"
++	r.WriteObject(ctx, name, "other!", time.Now())
++	f := &replayBackend{Fs: c.fremote, ids: map[string]string{"owner-id": name}}
++	c.fremote = f
++	c.opt.SafeWriteback = true
++	c.opt.WriteBack = 1 << 50
++	c.writeback.SetPaused(true)
++	item := c.Item(name)
++	itemWrite(t, item, "local!")
++	require.NoError(t, item.Close(nil))
++	require.ErrorIs(t, item.store(ctx, nil), errSavedConflict)
++	require.ErrorIs(t, item.store(ctx, nil), errSavedConflict) // same length, different checksum
++	require.True(t, c.Protected(""))
++	sibling := f.ids[item.info.CommitID]
++	require.NotEqual(t, name, sibling)
++
++	// The owner independently restores the intended bytes under the canonical name.
++	r.WriteObject(ctx, name, "local!", time.Now())
++	var canonical fs.Object
++	require.NoError(t, item.store(ctx, func(o fs.Object) { canonical = o }))
++	require.Equal(t, name, canonical.Remote())
++	require.False(t, c.Protected("")) // same guard used for configuration replacement
++	restored := newItem(c, name)
++	require.False(t, restored.info.Dirty)
++	require.Empty(t, restored.info.Issue)
++	require.Equal(t, 1, f.starts) // reconciliation issued no create or update
++	o, err := f.Fs.NewObject(ctx, sibling)
++	require.NoError(t, err)
++	require.Equal(t, canonical.Size(), o.Size())
++	require.NoError(t, item.Open(canonical))
++	buf := make([]byte, 6)
++	_, err = item.ReadAt(buf, 0)
++	require.NoError(t, err)
++	require.Equal(t, "local!", string(buf))
++	require.NoError(t, item.Close(nil))
++}
++
++func newSafetyCache(t *testing.T) (*fstest.Run, *Cache) {
++	t.Helper()
++	before := config.GetCacheDir()
++	require.NoError(t, config.SetCacheDir(t.TempDir()))
++	t.Cleanup(func() { _ = config.SetCacheDir(before) })
++	return newTestCache(t)
++}
++
++func TestLowReserveProtectsPriorBytes(t *testing.T) {
++	_, c := newSafetyCache(t)
++	c.opt.SafeWriteback = true
++	item := c.Item("pending")
++	itemWrite(t, item, "saved")
++	c.opt.CacheMinFreeSpace = 1 << 60
++	n, err := item.WriteAt([]byte("more"), 5)
++	require.Error(t, err)
++	require.Zero(t, n)
++	require.Zero(t, c.EvictClean("pending"))
++	raw, err := os.ReadFile(c.toOSPath("pending"))
++	require.NoError(t, err)
++	require.Equal(t, "saved", string(raw))
++	require.Error(t, item.Close(nil))
++}
++
++func TestPendingRandomOverwriteAndTruncate(t *testing.T) {
++	for _, tc := range []struct {
++		name     string
++		truncate bool
++		offset   int64
++		want     string
++	}{
++		{"random", false, 3, "abcNEWghij"},
++		{"truncate", true, 0, "NEW"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			r, c := newSafetyCache(t)
++			ctx := context.Background()
++			const original = "abcdefghij"
++			r.WriteObject(ctx, "image.bin", original, time.Now())
++			o, err := c.fremote.NewObject(ctx, "image.bin")
++			require.NoError(t, err)
++			c.opt.SafeWriteback = true
++			c.opt.WriteBack = 1 << 50
++			c.writeback.SetPaused(true)
++			item := c.Item("image.bin")
++			require.NoError(t, item.Open(o))
++			if tc.truncate {
++				require.NoError(t, item.Truncate(0))
++			}
++			n, err := item.WriteAt([]byte("NEW"), tc.offset)
++			require.NoError(t, err)
++			require.Equal(t, 3, n)
++			require.NoError(t, item.Close(nil))
++			restored := newItem(c, "image.bin")
++			require.NoError(t, restored.recoveryErr)
++			require.True(t, restored.info.Dirty)
++			require.False(t, restored.info.WriterOpen)
++			data, err := os.ReadFile(c.toOSPath("image.bin"))
++			require.NoError(t, err)
++			require.Equal(t, tc.want, string(data))
++			require.True(t, restored.info.Rs.Present(ranges.Range{Pos: 0, Size: int64(len(tc.want))}))
++			require.NoError(t, restored.reload(ctx))
++			unchanged, err := o.Open(ctx)
++			require.NoError(t, err)
++			defer unchanged.Close()
++			copy, err := io.ReadAll(unchanged)
++			require.NoError(t, err)
++			require.Equal(t, original, string(copy))
++		})
++	}
++}
++func TestEvictionPinPreservesHandleSelection(t *testing.T) {
++	_, c := newSafetyCache(t)
++	release := c.Pin("fresh")
++	require.False(t, c.InUse("fresh"))
++	require.True(t, c.Protected("fresh"))
++	c.EvictClean("fresh")
++	require.True(t, c.Protected("fresh"))
++	release()
++	require.False(t, c.Protected("fresh"))
++}
++
++func TestSealedWriterCanRecoverWithReaderStillOpen(t *testing.T) {
++	_, c := newSafetyCache(t)
++	c.opt.SafeWriteback = true
++	c.opt.WriteBack = 1 << 50
++	c.writeback.SetPaused(true)
++	item := c.Item("page")
++	item.StartWriter()
++	itemWrite(t, item, "contents")
++	require.NoError(t, item.Open(nil)) // second descriptor only reads
++	require.NoError(t, item.EndWriter(true))
++	require.NoError(t, item.Close(nil))
++	recovered := newItem(c, "page")
++	require.NoError(t, recovered.recoveryErr)
++	require.True(t, recovered.info.Dirty)
++	require.False(t, recovered.info.WriterOpen)
++	require.NoError(t, item.Close(nil))
++}
++func TestForegroundHitsClipToDeliveredRange(t *testing.T) {
++	h, t0 := ForegroundReadTotals()
++	RecordForegroundRead(ranges.Ranges{{Pos: 2, Size: 6}, {Pos: 18, Size: 2}}, 4, 5)
++	h1, t1 := ForegroundReadTotals()
++	require.EqualValues(t, 4, h1-h)
++	require.EqualValues(t, 5, t1-t0)
++}
++
++func TestMovedAmbiguousUploadStaysPending(t *testing.T) {
++	_, c := newSafetyCache(t)
++	ctx := context.Background()
++	f := &replayBackend{Fs: c.fremote, ids: map[string]string{}, loseAck: true}
++	c.fremote = f
++	c.opt.SafeWriteback = true
++	c.opt.WriteBack = 1 << 50
++	c.writeback.SetPaused(true)
++	i := c.Item("page")
++	itemWrite(t, i, "content")
++	require.NoError(t, i.Close(nil))
++	src, err := c.fcache.NewObject(ctx, "page")
++	require.NoError(t, err)
++	_, err = i.safeCommit(ctx, src)
++	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
++	o, err := f.Fs.NewObject(ctx, "page")
++	require.NoError(t, err)
++	moved, err := f.Fs.Features().Move(ctx, o, "moved")
++	require.NoError(t, err)
++	f.ids[i.info.CommitID] = "moved"
++	_, err = i.safeCommit(ctx, src)
++	require.Error(t, err)
++	require.True(t, i.IsDirty())
++	require.Equal(t, 1, f.starts)
++	data, err := moved.Open(ctx)
++	require.NoError(t, err)
++	defer data.Close()
++	actual, err := io.ReadAll(data)
++	require.NoError(t, err)
++	require.Equal(t, "content", string(actual))
++	got, err := os.ReadFile(c.toOSPath("page"))
++	require.NoError(t, err)
++	require.Equal(t, actual, got)
++}
+diff --git a/vfs/vfscache/writeback/writeback.go b/vfs/vfscache/writeback/writeback.go
+index 5a1d6b4..10c6b4b 100644
+--- a/vfs/vfscache/writeback/writeback.go
++++ b/vfs/vfscache/writeback/writeback.go
+@@ -6,6 +6,7 @@ import (
+ 	"container/heap"
+ 	"context"
+ 	"errors"
++	"math/rand/v2"
+ 	"sort"
+ 	"sync"
+ 	"sync/atomic"
+@@ -27,6 +28,8 @@ type Handle uint64
+ 
+ // WriteBack keeps track of the items which need to be written back to the disk at some point
+ type WriteBack struct {
++	paused    bool
++	completed int64
+ 	// read and written with atomic, must be 64-bit aligned
+ 	id Handle // id of the last writeBackItem created
+ 
+@@ -46,6 +49,7 @@ type WriteBack struct {
+ func New(ctx context.Context, opt *vfscommon.Options) *WriteBack {
+ 	wb := &WriteBack{
+ 		ctx:    ctx,
++		paused: opt.InitiallyPaused,
+ 		items:  writeBackItems{},
+ 		lookup: make(map[Handle]*writeBackItem),
+ 		opt:    opt,
+@@ -220,7 +224,7 @@ func (wb *WriteBack) _stopTimer() {
+ // reset the timer which runs the expiries
+ func (wb *WriteBack) _resetTimer() {
+ 	wbItem := wb._peekItem()
+-	if wbItem == nil {
++	if wbItem == nil || wb.paused {
+ 		wb._stopTimer()
+ 	} else {
+ 		if wb.expiry.Equal(wbItem.expiry) {
+@@ -377,8 +381,9 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
+ 		}
+ 		// push the item back on the queue for retry
+ 		wb._pushItem(wbItem)
+-		wb.items._update(wbItem, time.Now().Add(wbItem.delay))
++		wb.items._update(wbItem, time.Now().Add(jitteredDelay(wbItem.delay)))
+ 	} else {
++		wb.completed++
+ 		fs.Infof(wbItem.name, "vfs cache: upload succeeded try #%d", wbItem.tries)
+ 		// show that we are done with the item
+ 		wb._delItem(wbItem)
+@@ -430,7 +435,7 @@ func (wb *WriteBack) processItems(ctx context.Context) {
+ 	wb.mu.Lock()
+ 	defer wb.mu.Unlock()
+ 
+-	if wb.ctx.Err() != nil {
++	if wb.paused || wb.ctx.Err() != nil {
+ 		return
+ 	}
+ 
+@@ -547,3 +552,35 @@ func (wb *WriteBack) SetExpiry(id Handle, expiry time.Time, relative time.Durati
+ 	wb._resetTimer()
+ 	return nil
+ }
++
++// SetPaused prevents new starts. In-flight transfers may finish and verify their result.
++func (wb *WriteBack) SetPaused(paused bool) {
++	wb.mu.Lock()
++	defer wb.mu.Unlock()
++	wb.paused = paused
++	wb._resetTimer()
++}
++
++func (wb *WriteBack) Completed() int64 {
++	wb.mu.Lock()
++	defer wb.mu.Unlock()
++	return wb.completed
++}
++
++func (wb *WriteBack) Retry() {
++	wb.mu.Lock()
++	defer wb.mu.Unlock()
++	for _, q := range wb.lookup {
++		if !q.uploading {
++			wb.items._update(q, time.Now())
++		}
++	}
++	wb._resetTimer()
++}
++
++func jitteredDelay(base time.Duration) time.Duration {
++	if base <= 0 {
++		return 0
++	}
++	return base - time.Duration(rand.Int64N(int64(base/4)+1))
++}
+diff --git a/vfs/vfscache/writeback/writeback_test.go b/vfs/vfscache/writeback/writeback_test.go
+index 0b28958..f288559 100644
+--- a/vfs/vfscache/writeback/writeback_test.go
++++ b/vfs/vfscache/writeback/writeback_test.go
+@@ -782,3 +782,22 @@ func TestWriteBackCancelUpload(t *testing.T) {
+ 	checkInLookup(t, wb, wbItem)
+ 	assert.True(t, pi.cancelled)
+ }
++
++func TestRetryJitterBounds(t *testing.T) {
++	if jitteredDelay(0) != 0 {
++		t.Fatal("zero delay must remain zero")
++	}
++	for _, base := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, maxUploadDelay} {
++		seen := map[time.Duration]bool{}
++		for range 64 {
++			d := jitteredDelay(base)
++			if d < base-base/4 || d > base {
++				t.Fatalf("delay outside backoff bounds: %v", d)
++			}
++			seen[d] = true
++		}
++		if len(seen) < 2 {
++			t.Fatal("retries were synchronized")
++		}
++	}
++}
+diff --git a/vfs/vfscommon/options.go b/vfs/vfscommon/options.go
+index 927fff6..9ce015c 100644
+--- a/vfs/vfscommon/options.go
++++ b/vfs/vfscommon/options.go
+@@ -183,6 +183,9 @@ func init() {
+ 
+ // Options is options for creating the vfs
+ type Options struct {
++	InitiallyPaused bool `config:"-"`
++	SafeWriteback   bool `config:"-"`
++
+ 	NoSeek             bool          `config:"no_seek"`        // don't allow seeking if set
+ 	NoChecksum         bool          `config:"no_checksum"`    // don't check checksums if set
+ 	ReadOnly           bool          `config:"read_only"`      // if set VFS is read only

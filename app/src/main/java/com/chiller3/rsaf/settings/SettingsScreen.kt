@@ -234,6 +234,9 @@ fun SettingsScreen(
             onLocalNetworkGrant = {
                 requestPermissionsRequired.launch(Permissions.LOCAL_NETWORK)
             },
+            onAndroidDriveAdd = {
+                requestEditRemote.launch(Intent(context, AndroidDriveActivity::class.java))
+            },
             onRemoteAdd = { name ->
                 requestInteractiveConfiguration.launch(
                     InteractiveConfigurationActivity.createIntent(context, name, true),
@@ -355,6 +358,7 @@ private fun SettingsContent(
     onInhibitBatteryOptGrant: () -> Unit,
     onNotificationsGrant: () -> Unit,
     onLocalNetworkGrant: () -> Unit,
+    onAndroidDriveAdd: () -> Unit,
     onRemoteAdd: (String) -> Unit,
     onRemoteEdit: (String) -> Unit,
     onConfigurationImport: () -> Unit,
@@ -439,6 +443,17 @@ private fun SettingsContent(
             )
         }
 
+        item(key = "android_drive") {
+            Preference(
+                onClick = onAndroidDriveAdd,
+                enabled = importExportState == null,
+                shapes = BetterSegmentedShapes.single(),
+                title = { Text("Connect Google Drive") },
+                summary = { Text("Authorize a Google account on this device") },
+                modifier = Modifier.animateItem(),
+            )
+        }
+
         item(key = "add_remote") {
             Preference(
                 onClick = { showRemoteNameDialog = RemoteNameDialogAction.Add },
@@ -502,6 +517,27 @@ private fun SettingsContent(
                 shapes = BetterSegmentedShapes.bottom(),
                 title = { Text(text = stringResource(R.string.pref_export_configuration_name)) },
                 summary = { Text(text = stringResource(R.string.pref_export_configuration_desc)) },
+                modifier = Modifier.animateItem(),
+            )
+        }
+
+        item(key = "save_logs") {
+            Preference(
+                onClick = onSaveLogs,
+                shapes = BetterSegmentedShapes.single(),
+                title = { Text(text = stringResource(R.string.pref_save_logs_name)) },
+                summary = { Text(text = stringResource(R.string.pref_save_logs_desc)) },
+                modifier = Modifier.animateItem(),
+            )
+        }
+
+        item(key = "performance") {
+            val performanceContext = LocalContext.current
+            Preference(
+                onClick = { performanceContext.startActivity(Intent(performanceContext, PerformanceActivity::class.java)) },
+                shapes = BetterSegmentedShapes.single(),
+                title = { Text(stringResource(R.string.performance_title)) },
+                summary = { Text(stringResource(R.string.performance_summary)) },
                 modifier = Modifier.animateItem(),
             )
         }
@@ -641,16 +677,6 @@ private fun SettingsContent(
                 )
             }
 
-            item(key = "save_logs") {
-                Preference(
-                    onClick = onSaveLogs,
-                    shapes = BetterSegmentedShapes.middle(),
-                    title = { Text(text = stringResource(R.string.pref_save_logs_name)) },
-                    summary = { Text(text = stringResource(R.string.pref_save_logs_desc)) },
-                    modifier = Modifier.animateItem(),
-                )
-            }
-
             item(key = "add_internal_cache_remote") {
                 Preference(
                     onClick = onAddInternalCacheRemote,
@@ -666,14 +692,6 @@ private fun SettingsContent(
     showVfsWarningDialog?.let { reason ->
         VfsCacheDeletionDialog(
             reason = reason,
-            onConfirm = {
-                when (reason) {
-                    VfsCacheDeletionReason.Import -> onConfigurationImport()
-                    else -> throw IllegalStateException("Invalid reason: $reason")
-                }
-
-                showVfsWarningDialog = null
-            },
             onDismiss = {
                 showVfsWarningDialog = null
             }
@@ -759,6 +777,7 @@ private fun PreviewSettingsScreen() {
                 onInhibitBatteryOptGrant = {},
                 onNotificationsGrant = {},
                 onLocalNetworkGrant = {},
+                onAndroidDriveAdd = {},
                 onRemoteAdd = {},
                 onRemoteEdit = {},
                 onConfigurationImport = {},

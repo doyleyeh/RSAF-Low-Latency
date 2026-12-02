@@ -47,7 +47,6 @@ sealed interface VfsCacheDeletionReason : Parcelable {
 @Composable
 fun VfsCacheDeletionDialog(
     reason: VfsCacheDeletionReason,
-    onConfirm: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val resources = LocalResources.current
@@ -56,18 +55,13 @@ fun VfsCacheDeletionDialog(
         title = { Text(text = reason.getTitle(resources)) },
         text = {
             Column(modifier = Modifier.verticalScroll(state = rememberScrollState())) {
-                Text(text = stringResource(R.string.dialog_vfs_cache_deletion_message))
+                Text(text = stringResource(R.string.performance_cache_busy))
             }
         },
         onDismissRequest = onDismiss,
         confirmButton = {
-            TextButton(onClick = onConfirm) {
-                Text(text = stringResource(R.string.dialog_action_proceed_anyway))
-            }
-        },
-        dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text(text = stringResource(android.R.string.cancel))
+                Text(text = stringResource(android.R.string.ok))
             }
         },
     )

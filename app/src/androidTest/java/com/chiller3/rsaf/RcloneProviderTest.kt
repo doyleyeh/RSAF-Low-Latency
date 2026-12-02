@@ -14,6 +14,7 @@ import android.system.OsConstants
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.chiller3.rsaf.binding.rcbridge.Rcbridge
+import com.chiller3.rsaf.rclone.PerformanceController
 import com.chiller3.rsaf.rclone.RcloneProvider
 import com.chiller3.rsaf.rclone.RcloneRpc
 import org.junit.After
@@ -29,6 +30,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.IOException
+import org.json.JSONObject
 import java.time.Duration
 import java.time.Instant
 import kotlin.reflect.KMutableProperty0
@@ -142,7 +145,8 @@ class RcloneProviderTest {
 
     @After
     fun deleteTempRemote() {
-        RcloneRpc.deleteRemote(remote)
+        // SAF may deliver onRelease after the client has closed its descriptor.
+        retryTimeout(10_000) { RcloneRpc.deleteRemote(remote) }
         rootDir.deleteRecursively()
     }
 
@@ -365,6 +369,52 @@ class RcloneProviderTest {
             return block()
         } finally {
             setVfsCaching(null)
+        }
+    }
+
+    @Test
+    fun acknowledgedLocalWriteSurvivesClearAndBlocksRemoteRebinding() {
+        val name = "checkpoint-$remote.bin"
+        val expected = ByteArray(128 * 1024) { (it * 37).toByte() }
+        val resolver = appContext.contentResolver
+        resolver.openFileDescriptor(docUriFromRoot(name), "rw")!!.use { descriptor ->
+            val file = descriptor.fileDescriptor
+            var pos = 0
+            while (pos < expected.size) {
+                val count = Os.write(file, expected, pos, expected.size - pos)
+                assertTrue(count > 0)
+                pos += count
+            }
+            Os.fsync(file)
+            assertThrows(IOException::class.java) { RcloneRpc.deleteRemote(remote) }
+            assertTrue(RcloneRpc.remoteNames.contains(remote))
+            PerformanceController.action("clearSafe")
+
+            val data = File(appContext.filesDir, "rclone/vfs").walkTopDown()
+                .single { it.isFile && it.name == name }
+            assertArrayEquals(expected, data.readBytes())
+            val metadata = File(appContext.filesDir, "rclone/vfsMeta").walkTopDown()
+                .single { it.isFile && it.name == name }
+            assertTrue(JSONObject(metadata.readText()).getBoolean("Dirty"))
+        }
+        retryTimeout(10_000) { assertArrayEquals(expected, File(rootDir, name).readBytes()) }
+    }
+
+    @Test
+    fun pauseAndResumePersistWithoutDiscardingConfiguration() {
+        val initial = PerformanceController.options
+        try {
+            PerformanceController.action("pause")
+            assertTrue(PerformanceController.options.paused)
+            PerformanceController.action("resume")
+            assertFalse(PerformanceController.options.paused)
+            assertEquals(initial.copy(paused = false), PerformanceController.options)
+            val status = JSONObject(Rcbridge.rbPerformanceStatus())
+            for (key in listOf("cacheBytes", "pendingCount", "pendingBytes", "uploading", "completed")) {
+                assertTrue("Missing or negative dashboard metric $key", status.getLong(key) >= 0)
+            }
+        } finally {
+            PerformanceController.action(if (initial.paused) "pause" else "resume")
         }
     }
 

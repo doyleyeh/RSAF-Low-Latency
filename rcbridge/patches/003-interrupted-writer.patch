@@ -1,0 +1,131 @@
+diff --git a/vfs/dir.go b/vfs/dir.go
+index 111c099..9c5c78d 100644
+--- a/vfs/dir.go
++++ b/vfs/dir.go
+@@ -308,6 +308,21 @@ func (d *Dir) ForgetPath(relativePath string, entryType fs.EntryType) {
+ 	}
+ }
+ 
++// ForgetRecoveredFile removes the cached node and its virtual-add/delete marker without a backend operation.
++// The next lookup/listing refreshes this parent, including a remote object previously masked by the node.
++func (d *Dir) ForgetRecoveredFile(name string) {
++	parent := d.cachedDir(vfscommon.FindParent(name))
++	if parent == nil {
++		return
++	}
++	leaf := path.Base(name)
++	parent.mu.Lock()
++	defer parent.mu.Unlock()
++	parent._deleteVirtual(leaf)
++	delete(parent.items, leaf)
++	parent.read = time.Time{}
++}
++
+ // walk runs a function on all cached directories. It will be called
+ // on a directory's children first.
+ //
+diff --git a/vfs/vfs_test.go b/vfs/vfs_test.go
+index a462629..30d3f32 100644
+--- a/vfs/vfs_test.go
++++ b/vfs/vfs_test.go
+@@ -323,6 +323,29 @@ func TestVFSAddVirtual(t *testing.T) {
+ 	assert.Equal(t, int64(18), node.Size())
+ }
+ 
++func TestForgetRecoveredFileRevealsBackend(t *testing.T) {
++	r, v := newTestVFS(t)
++	ctx := context.Background()
++	root, err := v.Root()
++	require.NoError(t, err)
++	for _, leaf := range []string{"remote", "local-only", "untouched"} {
++		root.AddVirtual(leaf, 99, false)
++	}
++	remote := r.WriteObject(ctx, "remote", "original", t1)
++	root.ForgetRecoveredFile("remote")
++	root.mu.Lock()
++	_, otherVirtual := root.virtual["untouched"]
++	root.mu.Unlock()
++	require.True(t, otherVirtual)
++	root.ForgetRecoveredFile("local-only")
++	node, err := v.Stat("remote")
++	require.NoError(t, err)
++	require.EqualValues(t, len("original"), node.Size())
++	_, err = v.Stat("local-only")
++	require.ErrorIs(t, err, os.ErrNotExist)
++	r.CheckRemoteItems(t, remote)
++}
++
+ func TestVFSOpenFile(t *testing.T) {
+ 	r, vfs := newTestVFS(t)
+ 
+diff --git a/vfs/vfscache/item.go b/vfs/vfscache/item.go
+index fef1983..dcc7430 100644
+--- a/vfs/vfscache/item.go
++++ b/vfs/vfscache/item.go
+@@ -172,7 +172,7 @@ func newItem(c *Cache, name string) (item *Item) {
+ 	case c.opt.SafeWriteback && exists && !item.info.ValidRanges():
+ 		item.recoveryErr = errors.New("invalid cache ranges")
+ 	case item.info.Editing || item.info.WriterOpen:
+-		item.recoveryErr = errors.New("interrupted local write")
++		item.recoveryErr = errInterruptedWriter
+ 	case exists && statErr != nil:
+ 		item._removeMeta("clean file no longer cached")
+ 	}
+diff --git a/vfs/vfscache/safe_control.go b/vfs/vfscache/safe_control.go
+index 0610b5d..bcf2b23 100644
+--- a/vfs/vfscache/safe_control.go
++++ b/vfs/vfscache/safe_control.go
+@@ -10,6 +10,7 @@ import (
+ 	"path/filepath"
+ 	"strings"
+ 	"sync"
++	"syscall"
+ 	"time"
+ )
+ 
+@@ -60,6 +61,45 @@ func (c *Cache) Protected(name string) bool {
+ 	return false
+ }
+ 
++var errInterruptedWriter = errors.New("interrupted local write")
++
++// InterruptedWriter excludes pending uploads, conflicts, malformed ranges and ambiguous remote commits.
++func (info Info) InterruptedWriter() bool {
++	return info.Dirty && (info.WriterOpen || info.Editing) && info.CommitID == "" && !info.Conflict && info.Issue == "" && info.ValidRanges()
++}
++
++// WithInterrupted keeps the selected cache slot and its descriptor/transfer state stable.
++// The caller serializes SAF access and VFS lifetime. The callback operates on local files only.
++func (c *Cache) WithInterrupted(name string, discard bool, local func() error) error {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	item := c.item[name]
++	if item == nil {
++		return syscall.EBUSY
++	}
++	item.mu.Lock()
++	defer item.mu.Unlock()
++	if item.recoveryErr != errInterruptedWriter || !item.info.InterruptedWriter() || item.opens != 0 || item.pins != 0 ||
++		item.writers != 0 || item.fd != nil || item.pendingAccesses != 0 || item.closing != nil ||
++		item.beingReset || item.graceTimer != nil || item.downloaders != nil {
++		return syscall.EBUSY
++	}
++	for _, job := range c.writeback.Queue() {
++		if job.Name == name {
++			return syscall.EBUSY
++		}
++	}
++	if err := local(); err != nil {
++		return err
++	}
++	if discard {
++		delete(c.item, name)
++		delete(c.errItems, name)
++		c.used = max(0, c.used-item.info.Rs.Size())
++	}
++	return nil
++}
++
+ func (c *Cache) EvictClean(name string) int64 {
+ 	c.mu.Lock()
+ 	defer c.mu.Unlock()

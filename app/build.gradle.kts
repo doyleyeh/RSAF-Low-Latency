@@ -63,31 +63,14 @@ fun describeVersion(git: Git): VersionTriple {
     }
 }
 
-fun getVersionCode(triple: VersionTriple): Int {
-    val tag = triple.first
-    val (major, minor) = if (tag != null) {
-        if (!tag.startsWith('v')) {
-            throw IllegalArgumentException("Tag does not begin with 'v': $tag")
-        }
-
-        val pieces = tag.substring(1).split('.')
-        if (pieces.size != 2) {
-            throw IllegalArgumentException("Tag is not in the form 'v<major>.<minor>': $tag")
-        }
-
-        Pair(pieces[0].toInt(), pieces[1].toInt())
-    } else {
-        Pair(0, 0)
+// Eight slots per source revision preserve the upstream per-ABI numbering.
+// Every descendant of a published commit includes its history, including merges.
+fun getVersionCode(git: Git, head: ObjectId): Int =
+    org.eclipse.jgit.revwalk.RevWalk(git.repository).use { walk ->
+        walk.markStart(walk.parseCommit(head))
+        // Reserve the version slots used before the first public build.
+        Math.addExact(1_000_424, Math.multiplyExact(walk.count(), 8))
     }
-
-    // 4 bits for major version, 8 bits for minor version, 5 bits for git commit count, and 3 bits
-    // for the ABI.
-    assert(major in 0 until 1.shl(4))
-    assert(minor in 0 until 1.shl(8))
-    assert(triple.second in 0 until 1.shl(5))
-
-    return major.shl(8 + 5 + 3) or minor.shl(5 + 3) or triple.second.shl(3)
-}
 
 fun getVersionName(git: Git, triple: VersionTriple): String {
     val tag = triple.first?.replace(Regex("^v"), "") ?: "NONE"
@@ -109,10 +92,14 @@ fun getVersionName(git: Git, triple: VersionTriple): String {
 
 val git = Git.open(File(rootDir, ".git"))!!
 val gitVersionTriple = describeVersion(git)
-val gitVersionCode = getVersionCode(gitVersionTriple)
+val gitVersionCode = getVersionCode(git, gitVersionTriple.third)
 val gitVersionName = getVersionName(git, gitVersionTriple)
 
 val projectUrl = "https://github.com/chenxiaolong/RSAF"
+val forkSource = providers.environmentVariable("GITHUB_REPOSITORY").orNull
+    ?.takeIf { Regex("[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+").matches(it) }
+    ?.let { "https://github.com/$it/tree/${gitVersionTriple.third.name}" }
+    ?: "https://github.com/doyleyeh/RSAF-Low-Latency/tree/${gitVersionTriple.third.name}"
 
 val extraDir = layout.buildDirectory.map { it.dir("extra") }
 val archiveDir = extraDir.map { it.dir("archive") }
@@ -144,18 +131,18 @@ android {
     ndkVersion = "30.0.16248370"
 
     defaultConfig {
-        applicationId = "com.chiller3.rsaf"
+        applicationId = "dev.yeh.rsaf.lowlatency"
         minSdk = 28
         targetSdk = 37
         versionCode = gitVersionCode
         versionName = gitVersionName
 
-        base.archivesName.set("RSAF-$versionName")
+        base.archivesName.set("RSAF-Low-Latency-$versionName")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         buildConfigField("String", "PROJECT_URL_AT_COMMIT",
-            "\"${projectUrl}/tree/${gitVersionTriple.third.name}\"")
+            "\"${forkSource}\"")
 
         buildConfigField("String", "DOCUMENTS_AUTHORITY",
             "APPLICATION_ID + \".documents\"")
@@ -202,7 +189,7 @@ android {
         // Split by ABI because compiled golang code is huge and a universal APK is nearly 200 MiB
         abi {
             isEnable = true
-            isUniversalApk = false
+            isUniversalApk = true
             reset()
             include(*abis)
         }
@@ -221,10 +208,9 @@ android {
 androidComponents.onVariants { variant ->
     for (output in variant.outputs) {
         val abi = output.filters
-            .find { it.filterType == FilterConfiguration.FilterType.ABI }!!
-            .identifier
+            .find { it.filterType == FilterConfiguration.FilterType.ABI }?.identifier
 
-        output.versionCode.set(output.versionCode.get() + abis.indexOf(abi) + 1)
+        output.versionCode.set(output.versionCode.get() + (abi?.let { abis.indexOf(it) + 1 } ?: 0))
     }
 
     variant.sources.assets!!.addGeneratedSourceDirectory(archive) {
@@ -406,7 +392,26 @@ fun addGoEnvironment(options: ProcessForkOptions) {
     }
 }
 
+val prepareRclone = tasks.register("prepareRclone") {
+    val script = File(rootDir, "tools/prepare-rclone.go")
+    inputs.files(script, File(rcbridgeSrcDir, "go.mod"), File(rcbridgeSrcDir, "go.sum"),
+        fileTree(File(rcbridgeSrcDir, "patches")) { include("*.patch") },
+        golang.map { it.outputs.files }, goenv.map { it.outputs.files })
+    outputs.dir(File(rcbridgeSrcDir, "rclone-safety"))
+    val injected = project.objects.newInstance<InjectedExecOps>()
+    doLast {
+        val go = File(goBinDir, "go$exeExt")
+        injected.execOps.exec {
+            executable(go)
+            args("run", script.absolutePath, rootDir.absolutePath, go.absolutePath)
+            addGoEnvironment(this)
+            workingDir(rootDir)
+        }
+    }
+}
+
 val gomobile = tasks.register("gomobile") {
+    dependsOn(prepareRclone)
     val binDir = layout.buildDirectory.map { it.dir("bin") }
 
     inputs.files(
@@ -457,6 +462,7 @@ val gomobile = tasks.register("gomobile") {
 }
 
 val gowrapper = tasks.register("gowrapper") {
+    dependsOn(prepareRclone)
     val gowrapperDir = File(rcbridgeSrcDir, "gowrapper")
     val binDir = layout.buildDirectory.map { it.dir("bin") }
 
@@ -509,7 +515,7 @@ val rcbridgeRaw = tasks.register("rcbridgeRaw") {
         // works well enough.
         sdkComponentsBuildService
             .sdkLoader(
-                project.provider { "android-${android.compileSdk}" },
+                project.provider { "android-" + listOfNotNull(android.compileSdk, android.compileSdkMinor).joinToString(".") },
                 project.provider { Revision.parseRevision(android.buildToolsVersion) },
             )
             .androidJarProvider
@@ -521,7 +527,8 @@ val rcbridgeRaw = tasks.register("rcbridgeRaw") {
     inputs.files(
         File(rcbridgeSrcDir, "go.mod"),
         File(rcbridgeSrcDir, "go.sum"),
-        File(rcbridgeSrcDir, "rcbridge.go"),
+        fileTree(rcbridgeSrcDir) { include("*.go") },
+        prepareRclone.map { it.outputs.files },
         File(rcbridgeSrcDir, "envhack/envhack.go"),
         golang.map { it.outputs.files },
         goenv.map { it.outputs.files },
@@ -856,12 +863,10 @@ tasks.register("changelogPostRelease") {
 }
 
 tasks.register("versionPreRelease") {
-    // This needs to be computed manually since the git tag hasn't been created yet at this point.
-    val gitVersionCode = project.findProperty("releaseVersion")
-        ?.let { getVersionCode(VersionTriple("v$it", 0, ObjectId.zeroId())) }
-
+    // The release preparation commit adds one revision before it is tagged.
+    val releaseVersionCode = gitVersionCode + 8
     doLast {
-        File(rootDir, "metadata/version.txt").writeText(gitVersionCode!!.toString())
+        File(rootDir, "metadata/version.txt").writeText(releaseVersionCode.toString())
     }
 }
 

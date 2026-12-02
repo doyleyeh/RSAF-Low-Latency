@@ -231,6 +231,15 @@ func generateTrustStorePool() *x509.CertPool {
 // Initialize global aspects of the library.
 func RbInit() {
 	librclone.Initialize()
+	namespace.Lock()
+	vfsLock.Lock()
+	if len(vfsInstances) == 0 {
+		if err := finishDiscardClaims(config.GetCacheDir()); err != nil {
+			fs.Logf(nil, "Interrupted local discard needs another recovery pass")
+		}
+	}
+	vfsLock.Unlock()
+	namespace.Unlock()
 
 	ci := fs.GetConfig(context.Background())
 
@@ -387,6 +396,11 @@ func assignError(errOut *RbError, err error, fallback syscall.Errno) {
 // Clear fs and vfs instances associated with the specified remote. The vfs
 // instances, if any, will be shut down immediately.
 func RbCacheClearRemote(remote string, deleteCacheDir bool) {
+	namespace.Lock()
+	defer namespace.Unlock()
+	if busyRemote(remote) {
+		return
+	}
 	vfsLock.Lock()
 	defer vfsLock.Unlock()
 
@@ -397,10 +411,11 @@ func RbCacheClearRemote(remote string, deleteCacheDir bool) {
 
 		if deleteCacheDir {
 			fs.Logf(remote, "Deleting VFS cache directory")
-			v.CleanUp()
+			clearLive(v)
 		}
 
 		delete(vfsInstances, remote)
+		inactiveState.Store(nil)
 	}
 
 	parsed, err := fspath.Parse(remote)
@@ -412,6 +427,17 @@ func RbCacheClearRemote(remote string, deleteCacheDir bool) {
 // Clear cached fs and vfs instances. All vfs instances will be shut down
 // immediately.
 func RbCacheClearAll(deleteCacheDir bool) {
+	namespace.Lock()
+	defer namespace.Unlock()
+	if busyRemote("") {
+		return
+	}
+	clearInstances(deleteCacheDir)
+}
+
+// Called while namespace is write-locked, after verifying that no local write is at risk.
+func clearInstances(deleteCacheDir bool) {
+	inactiveState.Store(nil)
 	vfsLock.Lock()
 	defer vfsLock.Unlock()
 
@@ -421,7 +447,7 @@ func RbCacheClearAll(deleteCacheDir bool) {
 
 		if deleteCacheDir {
 			fs.Logf(k, "Deleting VFS cache directory")
-			vfs.CleanUp()
+			clearLive(vfs)
 		}
 
 		delete(vfsInstances, k)
@@ -440,7 +466,7 @@ func RbCacheCleanupMaxWaitSeconds() int64 {
 
 	for _, vfs := range vfsInstances {
 		if vfs.Opt.CacheMode != vfscommon.CacheModeOff {
-			maxWait = max(maxWait, vfs.Opt.CacheMaxAge+vfs.Opt.CachePollInterval)
+			maxWait = min(fs.Duration(35*time.Second), max(maxWait, vfs.Opt.CacheMaxAge+vfs.Opt.CachePollInterval))
 		}
 	}
 
@@ -491,6 +517,15 @@ func RbConfigClearPassword() {
 }
 
 func RbConfigLoad(deleteCacheDir bool, errOut *RbError) bool {
+	namespace.Lock()
+	defer namespace.Unlock()
+	vfsLock.Lock()
+	initialized := len(vfsInstances) > 0
+	vfsLock.Unlock()
+	if (deleteCacheDir || initialized) && busyRemote("") {
+		assignError(errOut, syscall.EBUSY, syscall.EBUSY)
+		return false
+	}
 	// We explicitly call this instead of config.LoadedData() so that errors can
 	// be reported
 	err := config.Data().Load()
@@ -521,7 +556,7 @@ func RbConfigLoad(deleteCacheDir bool, errOut *RbError) bool {
 		}
 	}
 
-	RbCacheClearAll(deleteCacheDir)
+	clearInstances(deleteCacheDir)
 
 	return true
 }
@@ -760,6 +795,13 @@ func getVfs(remote string) (*vfs.VFS, error) {
 	defer vfsLock.Unlock()
 
 	v, ok := vfsInstances[remote]
+	spec := getPerformanceSpec()
+	managed := managesDrive(remote)
+	if ok && (applied[remote] != spec || v.Opt.SafeWriteback != managed) && !instanceBusy(remote, v) {
+		v.Shutdown()
+		delete(vfsInstances, remote)
+		ok = false
+	}
 	if !ok {
 		fs.Logf(remote, "Creating new VFS instance")
 
@@ -774,12 +816,29 @@ func getVfs(remote string) (*vfs.VFS, error) {
 			return nil, err
 		}
 
-		v = vfs.New(context.Background(), f, &opts)
+		ctx := context.Background()
+		if managed {
+			configureDriveOpts(&opts, overrides, spec)
+			if err := validateDriveOpts(&opts); err != nil {
+				return nil, err
+			}
+			var ci *fs.ConfigInfo
+			ctx, ci = fs.AddConfig(ctx)
+			ci.Transfers = spec.Transfers
+		}
+		v = vfs.New(ctx, f, &opts)
+		if managed && v.DataCache() == nil {
+			v.Shutdown()
+			return nil, fmt.Errorf("failed to initialize persistent Drive cache")
+		}
+		applied[remote] = spec
 		vfsInstances[remote] = v
 
 		// Make Close() synchronous again because we rely on this for the in-use
 		// file tracker in RcloneProvider and also for upload error reporting.
-		v.Opt.WriteBack = 0
+		if !managed {
+			v.Opt.WriteBack = 0
+		}
 	}
 
 	return v, nil
@@ -810,6 +869,8 @@ type RbRemoteFeaturesResult struct {
 
 // Return supported features about the specified remote.
 func RbRemoteFeatures(remote string, errOut *RbError) *RbRemoteFeaturesResult {
+	namespace.RLock()
+	defer namespace.RUnlock()
 	f, err := getFs(remote)
 	if err != nil {
 		assignError(errOut, err, syscall.EINVAL)
@@ -875,6 +936,8 @@ func RbPathJoin(parentDoc string, leafName string) string {
 
 // Initialize the VFS for the specified document.
 func RbDocVfsInit(doc string, errOut *RbError) bool {
+	namespace.RLock()
+	defer namespace.RUnlock()
 	_, _, err := getVfsForDoc(doc)
 	if err != nil {
 		assignError(errOut, err, syscall.EINVAL)
@@ -968,6 +1031,8 @@ func newDirEntry(fi os.FileInfo, doc string, docIsParent bool) RbDirEntry {
 // List the contents of a directory. The entries are sorted lexicographically by
 // name.
 func RbDocListDir(doc string, errOut *RbError) *RbDirEntryList {
+	namespace.RLock()
+	defer namespace.RUnlock()
 	v, path, err := getVfsForDoc(doc)
 	if err != nil {
 		assignError(errOut, err, syscall.EINVAL)
@@ -992,6 +1057,8 @@ func RbDocListDir(doc string, errOut *RbError) *RbDirEntryList {
 
 // Stat a single document without following symlinks.
 func RbDocStat(doc string, errOut *RbError) *RbDirEntry {
+	namespace.RLock()
+	defer namespace.RUnlock()
 	v, path, err := getVfsForDoc(doc)
 	if err != nil {
 		assignError(errOut, err, syscall.EINVAL)
@@ -1010,6 +1077,8 @@ func RbDocStat(doc string, errOut *RbError) *RbDirEntry {
 
 // Create a directory with the specified permissions.
 func RbDocMkdir(doc string, perms int, errOut *RbError) bool {
+	namespace.RLock()
+	defer namespace.RUnlock()
 	v, path, err := getVfsForDoc(doc)
 	if err != nil {
 		assignError(errOut, err, syscall.EINVAL)
@@ -1046,6 +1115,12 @@ func RbDocMkdir(doc string, perms int, errOut *RbError) bool {
 // heavy use of custom (string) errors. Aside from EEXIST, errors cannot be
 // relied on for making decisions (eg. for TOCTOU avoidance).
 func RbDocRename(sourceDoc string, targetDoc string, errOut *RbError) bool {
+	namespace.Lock()
+	defer namespace.Unlock()
+	if err := checkMutation(sourceDoc, targetDoc); err != nil {
+		assignError(errOut, err, syscall.EBUSY)
+		return false
+	}
 	sourceVfs, sourcePath, err := getVfsForDoc(sourceDoc)
 	if err != nil {
 		assignError(errOut, err, syscall.EINVAL)
@@ -1073,6 +1148,12 @@ func RbDocRename(sourceDoc string, targetDoc string, errOut *RbError) bool {
 
 // Delete a document (optionally recursively).
 func RbDocRemove(doc string, recurse bool, errOut *RbError) bool {
+	namespace.Lock()
+	defer namespace.Unlock()
+	if err := checkMutation(doc); err != nil {
+		assignError(errOut, err, syscall.EBUSY)
+		return false
+	}
 	v, path, err := getVfsForDoc(doc)
 	if err != nil {
 		assignError(errOut, err, syscall.EINVAL)
@@ -1108,6 +1189,12 @@ func RbDocRemove(doc string, recurse bool, errOut *RbError) bool {
 // This uses server-side copying/moving if it's supported by the remote backend.
 // Otherwise, it falls back to downloading and reuploading the data.
 func RbDocCopyOrMove(sourceDoc string, targetDoc string, copy bool, errOut *RbError) bool {
+	namespace.Lock()
+	defer namespace.Unlock()
+	if err := checkMutation(sourceDoc, targetDoc); err != nil {
+		assignError(errOut, err, syscall.EBUSY)
+		return false
+	}
 	// If a document exists and is a file, then fs points to its parent
 	// directory and the filename is the document's filename. Otherwise, the fs
 	// points to the document directly and the filename is empty. This means we
@@ -1178,10 +1265,15 @@ func RbDocCopyOrMove(sourceDoc string, targetDoc string, copy bool, errOut *RbEr
 		return false
 	}
 
+	invalidateDocument(sourceDoc)
+	invalidateDocument(targetDoc)
 	return true
 }
 
 type RbFile struct {
+	doc             string
+	releasePin      func()
+	closed          goSync.Once
 	file            vfs.Handle
 	nonCachingWrite bool
 	flushed         bool
@@ -1189,6 +1281,8 @@ type RbFile struct {
 
 // Open a file in the VFS at the given path. This works like POSIX open().
 func RbDocOpen(doc string, flags int, mode int, errOut *RbError) *RbFile {
+	namespace.RLock()
+	defer namespace.RUnlock()
 	v, path, err := getVfsForDoc(doc)
 	if err != nil {
 		assignError(errOut, err, syscall.EINVAL)
@@ -1226,13 +1320,30 @@ func RbDocOpen(doc string, flags int, mode int, errOut *RbError) *RbFile {
 		}
 	}
 
+	var releasePin func()
+	if c := v.DataCache(); v.Opt.SafeWriteback && c != nil {
+		releasePin = c.Pin(path)
+	}
 	handle, err := v.OpenFile(path, flags, ioFs.FileMode(mode&int(ioFs.ModePerm)))
 	if err != nil {
+		if releasePin != nil {
+			releasePin()
+		}
 		assignError(errOut, err, syscall.EIO)
 		return nil
 	}
 
+	if releasePin == nil {
+		if _, cached := handle.(*vfs.RWFileHandle); cached {
+			if c := v.DataCache(); c != nil {
+				releasePin = c.Pin(path)
+			}
+		}
+	}
+	recordOpen(doc, 1)
 	return &RbFile{
+		doc:             doc,
+		releasePin:      releasePin,
 		file:            handle,
 		nonCachingWrite: nonCachingWrite,
 		flushed:         false,
@@ -1243,6 +1354,12 @@ func RbDocOpen(doc string, flags int, mode int, errOut *RbError) *RbFile {
 //
 // Even if an error is returned, the file handle should be considered closed.
 func (rbfile *RbFile) Close(errOut *RbError) bool {
+	defer rbfile.closed.Do(func() {
+		if rbfile.releasePin != nil {
+			rbfile.releasePin()
+		}
+		recordOpen(rbfile.doc, -1)
+	})
 	err := rbfile.file.Close()
 	// WriteFileHandle's Flush() method calls the internal close() method, which
 	// can only be done once.
@@ -1252,6 +1369,13 @@ func (rbfile *RbFile) Close(errOut *RbError) bool {
 	}
 
 	return true
+}
+
+// Mark a predictor-owned descriptor before its first read.
+func (rbfile *RbFile) MarkSpeculative() {
+	if h, ok := rbfile.file.(*vfs.RWFileHandle); ok {
+		h.SetSpeculative()
+	}
 }
 
 // Read from the file handle at the specified offset. This works like Linux's
@@ -1289,7 +1413,13 @@ func (rbfile *RbFile) WriteAt(data []byte, size int, offset int64, errOut *RbErr
 // Flush the file handle. This works like POSIX fsync(), including the fact that
 // the backend may totally ignore it.
 func (rbfile *RbFile) Flush(errOut *RbError) bool {
-	err := rbfile.file.Flush()
+	var err error
+	if !rbfile.nonCachingWrite {
+		err = rbfile.file.Sync()
+	}
+	if err == nil {
+		err = rbfile.file.Flush()
+	}
 	if err != nil {
 		assignError(errOut, err, syscall.EIO)
 		return false

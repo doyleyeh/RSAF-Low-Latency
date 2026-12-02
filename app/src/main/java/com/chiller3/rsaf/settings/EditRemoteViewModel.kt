@@ -13,6 +13,7 @@ import com.chiller3.rsaf.binding.rcbridge.RbRemoteFeaturesResult
 import com.chiller3.rsaf.binding.rcbridge.Rcbridge
 import com.chiller3.rsaf.extension.toException
 import com.chiller3.rsaf.extension.toSingleLineString
+import com.chiller3.rsaf.rclone.PerformanceController
 import com.chiller3.rsaf.rclone.RcloneConfig
 import com.chiller3.rsaf.rclone.RcloneRpc
 import com.chiller3.rsaf.rclone.VfsCache
@@ -173,10 +174,13 @@ class EditRemoteViewModel : ViewModel() {
         launchOperation { remote ->
             try {
                 withContext(Dispatchers.IO) {
-                    RcloneRpc.setRemoteConfig(remote, config)
-
-                    if (clearVfsCache) {
-                        Rcbridge.rbCacheClearRemote("$remote:", false)
+                    if (clearVfsCache || config.vfsOptions != null) {
+                        PerformanceController.ifConfigurationIdle {
+                            RcloneRpc.setRemoteConfig(remote, config)
+                            if (clearVfsCache) Rcbridge.rbCacheClearRemote("$remote:", false)
+                        }
+                    } else {
+                        RcloneRpc.setRemoteConfig(remote, config)
                     }
                 }
                 onSuccess?.let { it() }
@@ -217,6 +221,10 @@ class EditRemoteViewModel : ViewModel() {
         }
     }
 
+    fun setPerformanceEnabled(enabled: Boolean) {
+        setCustomOpt(RcloneRpc.RemoteConfig(performanceDisabled = !enabled), true)
+    }
+
     fun setVfsOptions(options: Map<String, String>, reload: Boolean) {
         setCustomOpt(RcloneRpc.RemoteConfig(vfsOptions = options), reload)
     }
@@ -235,9 +243,13 @@ class EditRemoteViewModel : ViewModel() {
 
             try {
                 withContext(Dispatchers.IO) {
-                    RcloneConfig.copyRemote(remote, newRemote)
                     if (delete) {
-                        RcloneRpc.deleteRemote(remote)
+                        PerformanceController.ifConfigurationIdle {
+                            RcloneConfig.copyRemote(remote, newRemote)
+                            RcloneRpc.deleteRemote(remote)
+                        }
+                    } else {
+                        RcloneConfig.copyRemote(remote, newRemote)
                     }
                 }
                 _activityActions.update {

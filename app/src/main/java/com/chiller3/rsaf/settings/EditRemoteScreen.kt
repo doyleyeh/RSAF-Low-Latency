@@ -162,6 +162,7 @@ fun EditRemoteScreen(
             onThumbnailsChange = { enabled ->
                 viewModel.setThumbnails(enabled)
             },
+            onPerformanceEnabledChange = viewModel::setPerformanceEnabled,
             onReportUsageChange = { enabled ->
                 viewModel.setReportUsage(enabled)
             },
@@ -210,6 +211,7 @@ private fun EditRemoteContent(
     onDynamicShortcutChange: (Boolean) -> Unit,
     onThumbnailsChange: (Boolean) -> Unit,
     onReportUsageChange: (Boolean) -> Unit,
+    onPerformanceEnabledChange: (Boolean) -> Unit,
     onVfsOptionsChange: (Map<String, String>, Boolean) -> Unit,
     isVfsCacheDirty: () -> Boolean,
     contentPadding: PaddingValues = PaddingValues(),
@@ -359,6 +361,20 @@ private fun EditRemoteContent(
                 )
             }
 
+            if (state.config.type == "drive") {
+                item(key = "performance_enabled") {
+                    SwitchPreference(
+                        checked = state.config.performanceDisabled != true,
+                        onCheckedChange = onPerformanceEnabledChange,
+                        enabled = allowExternalAccess,
+                        shapes = BetterSegmentedShapes.middle(),
+                        title = { Text(stringResource(R.string.performance_remote_enable)) },
+                        summary = { Text(stringResource(R.string.performance_remote_summary)) },
+                        modifier = Modifier.animateItem(),
+                    )
+                }
+            }
+
             item(key = "vfs_options") {
                 Preference(
                     onClick = { showVfsOptionsDialog = true },
@@ -375,16 +391,6 @@ private fun EditRemoteContent(
     showVfsWarningDialog?.let { reason ->
         VfsCacheDeletionDialog(
             reason = reason,
-            onConfirm = {
-                when (reason) {
-                    is VfsCacheDeletionReason.Rename ->
-                        showRemoteNameDialog = RemoteNameDialogAction.Rename(reason.remote)
-                    is VfsCacheDeletionReason.Delete -> onRemoteDelete()
-                    else -> throw IllegalStateException("Invalid reason: $reason")
-                }
-
-                showVfsWarningDialog = null
-            },
             onDismiss = {
                 showVfsWarningDialog = null
             }
@@ -476,6 +482,7 @@ private fun PreviewEditRemoteScreen() {
                 onDynamicShortcutChange = {},
                 onThumbnailsChange = {},
                 onReportUsageChange = {},
+                onPerformanceEnabledChange = {},
                 onVfsOptionsChange = { _, _ -> },
                 isVfsCacheDirty = { false },
                 contentPadding = params.contentPadding,

@@ -1,0 +1,50 @@
+/* SPDX-License-Identifier: MIT */
+:root {
+  color-scheme: light;
+  --paper: #f7f8f5;
+  --ink: #192d29;
+  --muted: #3e5350;
+  --accent: #15564c;
+  --rule: #b7c8c0;
+  font-family: "Source Sans 3", system-ui, sans-serif;
+  line-height: 1.6;
+  color: var(--ink);
+  background: var(--paper);
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+.wrap { width: min(66rem, calc(100% - 3rem)); margin-inline: auto; }
+header { border-bottom: 1px solid var(--rule); }
+.top, nav, footer { display: flex; align-items: center; flex-wrap: wrap; gap: 1.25rem; }
+.top { min-height: 4.8rem; justify-content: space-between; padding-block: .8rem; }
+.brand, nav a { text-decoration: none; }
+.brand { color: var(--ink); font-size: 1.2rem; font-weight: 720; }
+.brand span { font-weight: 480; }
+a { color: var(--accent); text-underline-offset: .18em; }
+a:hover, nav a[aria-current] { text-decoration: underline; }
+a:focus-visible { outline: 3px solid var(--accent); outline-offset: 4px; }
+.skip { position: absolute; transform: translateY(-200%); padding: .5rem; background: white; }
+.skip:focus { transform: none; }
+h1, h2 { line-height: 1.12; text-wrap: balance; }
+h1 { max-width: 18ch; margin: 0 0 1.5rem; font-size: clamp(2.5rem, 6.3vw, 4.9rem); font-weight: 620; letter-spacing: -.045em; }
+h2 { margin: 0 0 .85rem; font-size: clamp(1.35rem, 2.4vw, 1.8rem); font-weight: 600; letter-spacing: -.025em; }
+p, li { font-size: 1.05rem; }
+p { margin: 0 0 .9rem; }
+ol, ul { margin: 0; padding-left: 1.45rem; }
+li + li { margin-top: .65rem; }
+.intro, .reading { padding-top: clamp(2.4rem, 7vw, 5.6rem); }
+.intro { padding-bottom: clamp(2.2rem, 5vw, 3.6rem); }
+.lede { color: var(--muted); max-width: 54ch; font-size: clamp(1.15rem, 2.2vw, 1.45rem); }
+.action { margin-top: .55rem; display: inline-block; background: var(--accent); color: white; border-radius: .3rem; text-decoration: none; font-weight: 600; padding: .55rem 1.05rem; }
+.action:hover { text-decoration: underline; }
+.columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: clamp(2rem, 6vw, 5rem); border-block: 1px solid var(--rule); padding-block: 2rem; }
+.endnote { max-width: 70ch; padding-top: 2rem; }
+.reading { max-width: 72ch; }
+.reading h2 { margin-top: 2rem; }
+footer { border-top: 1px solid var(--rule); margin-top: 3rem; padding-block: 1.4rem 2.5rem; font-size: .92rem; }
+@media (max-width: 42rem) {
+  .wrap { width: calc(100% - 2.2rem); }
+  .top { gap: .45rem 1.5rem; }
+  nav { gap: .9rem; }
+  .columns { grid-template-columns: 1fr; }
+}
