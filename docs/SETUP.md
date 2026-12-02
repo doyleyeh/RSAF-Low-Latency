@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: MIT -->
-# Connect Google Drive and EhViewer
+# Connect Google Drive to Mihon and other Android apps
 
 ## Install
 
@@ -27,6 +27,10 @@ For a shared release or an existing project, use the following procedure.
 3. Transfer the encrypted file privately to the phone. In RSAF use **Import configuration**, select the file and enter the password on the device. Import replaces the current remote configuration. Export a protected copy of your current configuration beforehand. Imports can be blocked when local writes need recovery.
 4. Confirm the folder opens in the Android picker. Store the original encrypted file and its password separately. RSAF wraps its internal config encryption password using Android Keystore. A raw copy of another installation's app data will not transfer that key.
 
+## Set Mihon’s storage location
+
+In Mihon, use **Select a folder** during onboarding or **More → Settings → Data and storage → Storage location**. Pick a dedicated `Mihon` folder under your RSAF remote, then tap **Use this folder → Allow**. Mihon creates its own `local`, `downloads`, and `autobackup` subfolders. For a quick read test, add a CBZ to `local/Series name/` and open it from Mihon’s **Browse → Sources → Local source**. [Full walkthrough](USER_GUIDE.md#first-time-setup) · [Mihon storage layout](https://mihon.app/docs/faq/storage)
+
 ## Set EhViewer's download directory
 
 In stock EhViewer 2.0.2.9, open **Settings → Download → Download location** and choose **Document**. In the system picker, open the RSAF remote, enter a dedicated subfolder, tap **Use this folder**, and grant access. Keep RSAF's option to add filename extensions enabled. Begin with a small gallery. Confirm it opens in EhViewer and appears in Drive after the transfer completes.
@@ -35,7 +39,7 @@ This redirects the selected gallery directory. EhViewer keeps its private databa
 
 ## Day-to-day use
 
-With an External OAuth project in Testing, Google's seven-day authorization expiry applies to the full Drive scope for both the phone-account flow and a desktop import. For phone authorization, repeat **Connect Google Drive** with the original remote name, account and folder ID when consent is requested. After a normal phone restart, unlock once and use EhViewer as usual. RSAF schedules recovery of eligible pending uploads when transfers are enabled and Android permits it. [Audience rules](https://support.google.com/cloud/answer/15549945) · [User guide and settings reference](USER_GUIDE.md)
+With an External OAuth project in Testing, Google's seven-day authorization expiry applies to the full Drive scope for both the phone-account flow and a desktop import. For phone authorization, repeat **Connect Google Drive** with the original remote name, account and folder ID when consent is requested. After a normal phone restart, unlock once and use your reader as usual. RSAF schedules recovery of eligible pending uploads when transfers are enabled and Android permits it. [Audience rules](https://support.google.com/cloud/answer/15549945) · [User guide and settings reference](USER_GUIDE.md)
 
 To enable protected in-place updates where supported, open **Performance and cache → Test safe file replacement** and select a disposable subfolder of the managed Drive remote. This exercises a competing edit on a synthetic binary object. A positive result is tied to the configured Drive identity. Unverified or ambiguous replacements use conflict handling to preserve the remote original. Recheck after changing accounts or roots.
 

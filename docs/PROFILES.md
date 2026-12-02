@@ -22,7 +22,7 @@ A MiB is 1,048,576 bytes. The reserve is free space on the app’s filesystem. T
 
 ## Reading the dashboard
 
-When EhViewer downloads a gallery to a managed Drive folder, it saves each page through RSAF. RSAF writes the bytes to its private disk cache on the phone. Closing the page makes it eligible for upload after the write-back delay. EhViewer can reopen the cached page while RSAF is still uploading other pages. A large gallery can therefore show as downloaded in EhViewer while the dashboard still lists pending files.
+When an Android app saves a file to a managed Drive folder, RSAF writes the bytes to its private disk cache. Closing the file makes it eligible for upload after the configured delay. A chapter may be readable in the app while RSAF still has pending uploads.
 
 - **Cached** is the engine's accounted cache usage. **Free** is available capacity on the app's filesystem. The configured budget does not preallocate disk.
 - **Pending** counts files whose local writes still need a verified upload or recovery. A file can remain pending during its upload. **Uploading** counts transfers currently in flight. **Completed** counts verified Drive commits across the app and survives an app restart. **Failed** counts current entries with an issue. Recent error categories can remain visible after an issue clears.

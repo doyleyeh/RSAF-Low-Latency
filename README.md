@@ -1,17 +1,17 @@
 <!-- SPDX-License-Identifier: MIT -->
 # RSAF Low-Latency Edition
 
-RSAF Low-Latency Edition makes cloud storage available in Android's system file picker. Select a Google Drive folder in EhViewer or another app that supports the Storage Access Framework (SAF). The reader can reopen cached pages immediately, and RSAF uploads completed writes in the background.
+RSAF Low-Latency Edition makes cloud storage available in Android's system file picker. Select a Google Drive folder in Mihon, EhViewer, or another app that supports the Storage Access Framework (SAF). The reader can reopen cached pages immediately, and RSAF uploads completed writes in the background.
 
-This fork of [RSAF v4.18](https://github.com/chenxiaolong/RSAF/tree/v4.18) uses rclone v1.76.0 and supports Android 9 and newer. It installs alongside upstream RSAF. The EhViewer instructions cover [stock EhViewer 2.0.2.9](https://github.com/xiaojieonly/Ehviewer_CN_SXJ/releases/tag/2.0.2.9).
+This fork of [RSAF v4.18](https://github.com/chenxiaolong/RSAF/tree/v4.18) uses rclone v1.76.0 and supports Android 9 and newer. It installs alongside upstream RSAF. The primary walkthrough uses [Mihon 0.21.3](https://github.com/mihonapp/mihon/releases/tag/v0.21.3), with separate instructions for [stock EhViewer 2.0.2.9](https://github.com/xiaojieonly/Ehviewer_CN_SXJ/releases/tag/2.0.2.9).
 
 [App homepage](https://doyleyeh.github.io/projects/rsaf-low-latency/) · [Privacy policy](https://doyleyeh.github.io/projects/rsaf-low-latency/privacy/) · [Terms of service](https://doyleyeh.github.io/projects/rsaf-low-latency/terms/)
 
 ## Connect a library
 
 1. Install an APK built from this project. In RSAF, open **Connect Google Drive**, enter a name, select your Google account and approve access. To expose a single folder, enter its Drive folder ID. Direct sign-in requires the APK's package and signing certificate to be registered with Google. An encrypted desktop rclone configuration is another option. [Drive setup](docs/SETUP.md)
-2. In EhViewer, choose **Settings → Download → Download location → Document**. Open the remote in Android's file picker, select the folder that will hold your galleries and tap **Use this folder → Allow**. Other compatible apps can select the same folder independently. [First-time walkthrough and settings](docs/USER_GUIDE.md)
-3. Download a small gallery. In RSAF, open **Performance and cache**. When **Pending** and **Uploading** reach zero, open a downloaded image in Google Drive on another device. EhViewer saves each page to the phone's cache before RSAF completes its upload. [Dashboard and profile settings](docs/PROFILES.md)
+2. In Mihon, choose **Select a folder** at setup, or **More → Settings → Data and storage → Storage location**. In Android’s picker, open the RSAF remote, select a dedicated `Mihon` folder and tap **Use this folder → Allow**. [First-time walkthrough, including EhViewer](docs/USER_GUIDE.md)
+3. Put a CBZ in `Mihon/local/Series name/` and open it in **Browse → Sources → Local source**. When writing files, check **Performance and cache** in RSAF and allow pending uploads to finish before checking Drive from another device. [Dashboard and profile settings](docs/PROFILES.md)
 
 ## Cache and recovery
 
