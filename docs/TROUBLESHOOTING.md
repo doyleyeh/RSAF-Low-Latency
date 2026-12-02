@@ -14,6 +14,7 @@
 | Quota or throttling persists | Free Drive storage for a storage-quota error. For request throttling, allow backoff or reduce concurrency. Check the user's API quota dashboard. |
 | A conflict or partial file appears | Preserve both versions. Compare the Drive ID, revision, size and checksum. Close open files, pause transfers and let in-flight uploads finish before exporting. A partial export has the local file’s logical length. Missing sparse ranges appear as zeroes and interrupted bytes can be uncertain. It contains no validity map. Keep the source installation until recovery is verified. |
 | Offline pages are missing | The reader can need metadata or uncached ranges. Reconnect and retry. Check whether the working set fits the configured budget. |
+| A downloaded chapter keeps its temporary name | RSAF waits for the source upload before renaming. A paused, offline or stalled upload can return “busy.” Keep the temporary file, resume transfers and retry the rename once the upload finishes. If another file already has the intended name, check both files before deciding which to keep. |
 | APK update fails | Compare package, ABI, version code and signing certificate. Locate the original key before considering reinstallation. |
 
 ## Resolve an interrupted local write

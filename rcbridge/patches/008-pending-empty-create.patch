@@ -1,0 +1,315 @@
+diff --git a/vfs/vfscache/item.go b/vfs/vfscache/item.go
+--- a/vfs/vfscache/item.go
++++ b/vfs/vfscache/item.go
+@@ -80,21 +80,29 @@
+ 	closing         chan struct{}            // non-nil while a grace-period close is tearing the handle down, closed when done
+ }
+ 
++// The original empty create may have landed before cancellation. Carry its
++// exact reserved identity forward independently of the reader's first payload.
++type pendingEmptyCreate struct {
++	ID      string
++	ModTime time.Time
++}
++
+ // Info is persisted to backing store
+ type Info struct {
+-	FillEmpty   bool          `json:",omitempty"`
+-	WriterOpen  bool          `json:",omitempty"`
+-	BaseID      string        `json:",omitempty"`
+-	CommitID    string        `json:",omitempty"`
+-	Conflict    bool          `json:",omitempty"`
+-	Editing     bool          `json:",omitempty"`
+-	Issue       string        `json:",omitempty"`
+-	ModTime     time.Time     // last time file was modified
+-	ATime       time.Time     // last time file was accessed
+-	Size        int64         // size of the file
+-	Rs          ranges.Ranges // which parts of the file are present
+-	Fingerprint string        // fingerprint of remote object
+-	Dirty       bool          // set if the backing file has been modified
++	PendingEmpty *pendingEmptyCreate `json:",omitempty"`
++	FillEmpty    bool                `json:",omitempty"`
++	WriterOpen   bool                `json:",omitempty"`
++	BaseID       string              `json:",omitempty"`
++	CommitID     string              `json:",omitempty"`
++	Conflict     bool                `json:",omitempty"`
++	Editing      bool                `json:",omitempty"`
++	Issue        string              `json:",omitempty"`
++	ModTime      time.Time           // last time file was modified
++	ATime        time.Time           // last time file was accessed
++	Size         int64               // size of the file
++	Rs           ranges.Ranges       // which parts of the file are present
++	Fingerprint  string              // fingerprint of remote object
++	Dirty        bool                // set if the backing file has been modified
+ }
+ 
+ // Items are a slice of *Item ordered by ATime
+@@ -474,6 +482,7 @@
+ 			}
+ 		}
+ 		item.info.CommitID = ""
++		item.info.PendingEmpty = nil
+ 		item.info.Conflict = false
+ 		item.info.FillEmpty = false
+ 		item.info.Issue = ""
+diff --git a/vfs/vfscache/safe_write.go b/vfs/vfscache/safe_write.go
+--- a/vfs/vfscache/safe_write.go
++++ b/vfs/vfscache/safe_write.go
+@@ -19,10 +19,12 @@
+ 	"runtime"
+ 	"strings"
+ 	"syscall"
++	"time"
+ 
+ 	"github.com/rclone/rclone/fs"
+ 	"github.com/rclone/rclone/fs/config"
+ 	"github.com/rclone/rclone/fs/hash"
++	"github.com/rclone/rclone/fs/object"
+ )
+ 
+ // A separate transaction directory keeps crash leftovers out of the recursive VFS cache loader.
+@@ -116,9 +118,23 @@
+ 			return errors.New("base integrity check failed")
+ 		}
+ 	}
+-	if !item.modified && item.info.Dirty && item.info.CommitID != "" {
+-		// A previous ambiguous create may already exist. Reconcile before changing its bytes.
+-		return errors.New("commit acknowledgment outstanding; retry before editing")
++	if !item.modified && item.info.Dirty {
++		// Removing a running upload joins it. Recheck the journal afterwards: the
++		// uploader can reserve a Drive ID even while cancellation is arriving.
++		if item.info.CommitID != "" && !item.info.initialEmptyCreate() {
++			return errors.New("commit acknowledgment outstanding; retry before editing")
++		}
++		item.mu.Unlock()
++		item.c.writeback.Remove(item.writeBackID)
++		item.mu.Lock()
++		if item.info.Dirty && item.info.CommitID != "" {
++			if !item.info.initialEmptyCreate() {
++				return errors.New("commit acknowledgment outstanding; retry before editing")
++			}
++			item.info.PendingEmpty = &pendingEmptyCreate{ID: item.info.CommitID, ModTime: item.info.ModTime}
++			item.info.CommitID = ""
++			item.info.Issue = "" // the prior error belonged to the empty create
++		}
+ 	}
+ 	if !item.info.Dirty {
+ 		if err := syncParents(filepath.Dir(item.c.toOSPath(item.name)), config.GetCacheDir()); err != nil {
+@@ -129,6 +145,12 @@
+ 	item.info.WriterOpen = true
+ 	item._dirty()
+ 	return item._save()
++}
++
++func (info Info) initialEmptyCreate() bool {
++	return info.Size == 0 && !info.Editing && !info.WriterOpen && info.BaseID == "" &&
++		info.Fingerprint == "" && !info.Conflict && !info.FillEmpty && info.PendingEmpty == nil &&
++		info.Issue != "conflict-copy" && info.Issue != "duplicate-name"
+ }
+ 
+ func (item *Item) finishSafeEdit() error {
+@@ -244,6 +266,7 @@
+ 	}
+ 	item.mu.Lock()
+ 	base, id, name, fingerprint, conflict, issue, fillEmpty := item.info.BaseID, item.info.CommitID, item.name, item.info.Fingerprint, item.info.Conflict, item.info.Issue, item.info.FillEmpty
++	pendingEmpty := item.info.PendingEmpty
+ 	item.mu.Unlock()
+ 	sum, err := payload.Hash(ctx, hash.MD5)
+ 	if err != nil {
+@@ -285,6 +308,38 @@
+ 		current, err := item.c.fremote.NewObject(ctx, name)
+ 		if err != nil && !errors.Is(err, fs.ErrorObjectNotFound) {
+ 			return nil, err
++		}
++		if pendingEmpty != nil {
++			if current == nil {
++				// Settle the prior empty request with its original ID and timestamp.
++				// A late Drive response and a retry refer to the same object.
++				_, err = backend.SafeByID(ctx, pendingEmpty.ID, name)
++				if errors.Is(err, fs.ErrorObjectNotFound) {
++					empty := object.NewMemoryObject(name, pendingEmpty.ModTime, nil)
++					_, err = backend.SafeCreate(ctx, pendingEmpty.ID, name, empty)
++				}
++				if err != nil {
++					return nil, err
++				}
++				current, err = item.c.fremote.NewObject(ctx, name)
++				if err != nil {
++					return nil, err
++				}
++			}
++			// A changed file, a reused name, or an object without our creation
++			// marker takes the normal conflict path. Never replace its contents.
++			identity, ok := current.(fs.IDer)
++			if ok && identity.ID() == pendingEmpty.ID && current.Size() == 0 &&
++				current.ModTime(ctx).Truncate(time.Millisecond).Equal(pendingEmpty.ModTime.Truncate(time.Millisecond)) {
++				fp := fs.Fingerprint(ctx, current, false)
++				owned, err := backend.SafeOwnsEmpty(ctx, pendingEmpty.ID, name, fp)
++				if err != nil {
++					return nil, err
++				}
++				if owned {
++					base, fingerprint = pendingEmpty.ID, fp
++				}
++			}
+ 		}
+ 		if current != nil && verify(current) {
+ 			identity, ok := current.(fs.IDer)
+@@ -332,6 +387,7 @@
+ 		}
+ 		item.mu.Lock()
+ 		item.info.CommitID, item.info.Conflict, item.info.FillEmpty = id, conflict, fillEmpty
++		item.info.BaseID, item.info.Fingerprint, item.info.PendingEmpty = base, fingerprint, nil
+ 		err = item._save()
+ 		item.mu.Unlock()
+ 		if err != nil {
+diff --git a/vfs/vfscache/pending_empty_test.go b/vfs/vfscache/pending_empty_test.go
+new file mode 100644
+--- /dev/null
++++ b/vfs/vfscache/pending_empty_test.go
+@@ -0,0 +1,145 @@
++package vfscache
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/stretchr/testify/require"
++)
++
++type delayedEmptyCreate struct {
++	*emptyCommitFixture
++	started           chan struct{}
++	serverReceived    bool
++	beforeReservation bool
++}
++
++func (f *delayedEmptyCreate) SafeReserveID(ctx context.Context) (string, error) {
++	if f.beforeReservation && f.started != nil {
++		started := f.started
++		f.started = nil
++		close(started)
++		<-ctx.Done()
++	}
++	return f.emptyCommitFixture.SafeReserveID(ctx)
++}
++
++func (f *delayedEmptyCreate) SafeCreate(ctx context.Context, id, name string, src fs.Object) (fs.Object, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	if src.Size() == 0 && f.started != nil {
++		started := f.started
++		f.started = nil
++		if f.serverReceived {
++			if _, err := f.replayBackend.SafeCreate(ctx, id, name, src); err != nil {
++				return nil, err
++			}
++		}
++		close(started)
++		<-ctx.Done()
++		return nil, ctx.Err()
++	}
++	return f.replayBackend.SafeCreate(ctx, id, name, src)
++}
++
++func TestFirstWriteDuringEmptyUpload(t *testing.T) {
++	const name = "chapter.cbz"
++	const body = "chapter pages"
++	for _, tc := range []struct {
++		name                                          string
++		received, edited, truncate, beforeReservation bool
++	}{
++		{name: "reservation during cancellation", beforeReservation: true},
++		{name: "create not received", truncate: true},
++		{name: "acknowledgment outstanding", received: true},
++		{name: "another writer filled the placeholder", received: true, edited: true, truncate: true},
++		{name: "another writer claimed the name", edited: true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			ctx := context.Background()
++			r, c := newSafetyCache(t)
++			c.opt.SafeWriteback = true
++			c.opt.WriteBack = 1 << 50
++			c.writeback.SetPaused(true)
++			started := make(chan struct{})
++			f := &delayedEmptyCreate{
++				emptyCommitFixture: &emptyCommitFixture{replayBackend: &replayBackend{Fs: c.fremote, ids: map[string]string{}}},
++				started:            started, serverReceived: tc.received, beforeReservation: tc.beforeReservation,
++			}
++			c.fremote = f
++			item := c.Item(name)
++			require.NoError(t, item.Open(nil))
++			require.NoError(t, item.Truncate(0))
++			require.NoError(t, item.Close(nil))
++			c.Nudge(name)
++			c.writeback.SetPaused(false)
++			select {
++			case <-started:
++			case <-time.After(5 * time.Second):
++				t.Fatal("empty upload did not start")
++			}
++			t.Cleanup(func() { c.writeback.Remove(item.writeBackID) })
++			c.writeback.SetPaused(true)
++			require.NoError(t, item.Open(nil))
++			if tc.truncate {
++				require.NoError(t, item.Truncate(0))
++			}
++			n, err := item.WriteAt([]byte(body), 0)
++			require.NoError(t, err)
++			require.Equal(t, len(body), n)
++			// A crash before this writer closes leaves a local-only interrupted
++			// payload. The earlier request could have uploaded only zero bytes.
++			interrupted := newItem(c, name)
++			require.ErrorIs(t, interrupted.recoveryErr, errInterruptedWriter)
++			require.True(t, interrupted.info.InterruptedWriter())
++			require.NotNil(t, interrupted.info.PendingEmpty)
++			require.NoError(t, item.Close(nil))
++			recovered := newItem(c, name)
++			require.NoError(t, recovered.recoveryErr)
++			require.NotNil(t, recovered.info.PendingEmpty)
++			require.Equal(t, "reserved-1", recovered.info.PendingEmpty.ID)
++			if tc.edited {
++				r.WriteObject(ctx, name, "independent edit", time.Now().Add(time.Hour))
++				if !tc.received {
++					f.ids["separate-id"] = name
++				}
++			}
++			err = recovered.store(ctx, nil)
++			if tc.edited {
++				require.ErrorIs(t, err, errSavedConflict)
++				checkObject(t, r, name, "independent edit")
++				checkObject(t, r, f.ids[recovered.info.CommitID], body)
++				require.True(t, recovered.IsDirty())
++			} else {
++				require.NoError(t, err)
++				checkObject(t, r, name, body)
++				require.False(t, recovered.IsDirty())
++				require.Len(t, f.ids, 1)
++			}
++		})
++	}
++}
++
++func TestPendingNonemptyUploadStillBlocksEdits(t *testing.T) {
++	_, c := newSafetyCache(t)
++	c.opt.SafeWriteback = true
++	c.opt.WriteBack = 1 << 50
++	c.writeback.SetPaused(true)
++	const name = "chapter.cbz"
++	f := &replayBackend{Fs: c.fremote, ids: map[string]string{}, loseAck: true}
++	c.fremote = f
++	item := c.Item(name)
++	itemWrite(t, item, "original")
++	require.NoError(t, item.Close(nil))
++	require.Error(t, item.store(context.Background(), nil))
++	recovered := newItem(c, name)
++	require.NoError(t, recovered.Open(nil))
++	n, err := recovered.WriteAt([]byte("modified"), 0)
++	require.Zero(t, n)
++	require.ErrorContains(t, err, "acknowledgment outstanding")
++	require.Nil(t, recovered.info.PendingEmpty)
++	require.NoError(t, recovered.Close(nil))
++}

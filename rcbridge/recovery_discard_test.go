@@ -128,8 +128,21 @@ func TestRefuseOtherRecoveryClasses(t *testing.T) {
 }
 
 func TestTornWriteRequiresVerifiedExport(t *testing.T) {
+	checkTornWriteRequiresVerifiedExport(t, vfscache.Info{})
+}
+
+func TestTornFirstFillRequiresVerifiedExport(t *testing.T) {
+	var info vfscache.Info
+	require.NoError(t, json.Unmarshal([]byte(`{"PendingEmpty":{"ID":"reserved-empty-id","ModTime":"2024-06-03T05:06:07Z"}}`), &info))
+	require.NotNil(t, info.PendingEmpty)
+	checkTornWriteRequiresVerifiedExport(t, info)
+}
+
+func checkTornWriteRequiresVerifiedExport(t *testing.T, info vfscache.Info) {
+	t.Helper()
 	dir := recoverySandbox(t)
-	id := recoveryPair(t, dir, "reader/page", "extended", vfscache.Info{Dirty: true, Editing: true, WriterOpen: true, Size: 4})
+	info.Dirty, info.Editing, info.WriterOpen, info.Size = true, true, true, 4
+	id := recoveryPair(t, dir, "reader/page", "extended", info)
 	s := recoverySnap(t, id)
 	require.True(t, s.NeedsBackup)
 	var fault RbError
