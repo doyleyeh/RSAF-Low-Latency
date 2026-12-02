@@ -35,6 +35,9 @@ import java.io.IOException
 import org.json.JSONObject
 import java.time.Duration
 import java.time.Instant
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.reflect.KMutableProperty0
 
 @RunWith(AndroidJUnit4::class)
@@ -671,6 +674,33 @@ class RcloneProviderTest {
             assertEquals(name, resolver.openInputStream(chapter)!!.bufferedReader().use { it.readText() })
             val other = readers.single { it != name }
             assertFalse(DocumentsContract.isChildDocument(resolver, docUriFromRoot("Android_main", other), chapter))
+        }
+    }
+
+    @Test
+    fun renameWaitsForAnImageTypeReaderToReleaseThePage() {
+        val resolver = appContext.contentResolver
+        val page = File(rootDir, "001.tmp").apply { writeText("page bytes") }
+        val pageUri = docUriFromRoot(page.name)
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val started = CountDownLatch(1)
+            val renamed = resolver.openInputStream(pageUri)!!.use { reader ->
+                assertEquals('p'.code, reader.read())
+                executor.submit<Uri?> {
+                    started.countDown()
+                    DocumentsContract.renameDocument(resolver, pageUri, "001.jpg")
+                }.also {
+                    assertTrue(started.await(3, TimeUnit.SECONDS))
+                    // Android can deliver its release callback after the reader requests the rename.
+                    Thread.sleep(250)
+                }
+            }.get(5, TimeUnit.SECONDS)
+            assertEquals("001.jpg", renamed?.docBasename())
+            assertEquals("page bytes", File(rootDir, "001.jpg").readText())
+            assertFalse(page.exists())
+        } finally {
+            executor.shutdownNow()
         }
     }
 

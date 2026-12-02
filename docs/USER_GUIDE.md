@@ -21,6 +21,8 @@ Mihon keeps downloaded chapters under `downloads/` and automatic backups under `
 
 **What was tested.** The maintainer reports successful use of Mihon with their Drive connection on a physical phone. In a separate automated test on Android 15 with an isolated local backend, stock Mihon 0.21.3 retained read/write access, displayed three local CBZ pages and produced a readable backup. Its downloaded chapter contained three images that matched the test source byte for byte.
 
+If the pages appear in Drive and the chapter stays queued, check the temporary page names and the final chapter archive before retrying. [Mihon queue troubleshooting](TROUBLESHOOTING.md#mihon-shows-downloaded-pages-but-keeps-the-chapter-queued)
+
 ## Using EhViewer or another app
 
 **Sharing one Drive connection between readers.** Connect the parent library folder once in RSAF. In EhViewer’s picker, select its own subfolder, for example `Reader Library/Ehviewer`. In Mihon’s picker, select the sibling `Reader Library/Mihon`. Choose **Use this folder → Allow** in each app. Both readers can use their respective folder at the same time. This layout needs one RSAF remote and one Google sign-in. Granting each reader only its own folder also keeps its downloads, backups and cleanup operations within that selection.

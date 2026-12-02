@@ -17,6 +17,14 @@
 | A downloaded chapter keeps its temporary name | RSAF waits for the source upload before renaming. A paused, offline or stalled upload can return “busy.” Keep the temporary file, resume transfers and retry the rename once the upload finishes. If another file already has the intended name, check both files before deciding which to keep. |
 | APK update fails | Compare package, ABI, version code and signing certificate. Locate the original key before considering reinstallation. |
 
+## Mihon shows downloaded pages but keeps the chapter queued
+
+Mihon writes pages into a chapter folder ending in `_tmp`. It renames each numbered `.tmp` file to its image filename, checks the page count, then creates the final chapter folder or CBZ. Images can already be visible in Drive while the chapter is still at one of those steps. [Mihon’s download and completion checks](https://github.com/mihonapp/mihon/blob/feadad5e1e2bf638be6e2ca317d11657b09d4596/app/src/main/java/eu/kanade/tachiyomi/data/download/Downloader.kt#L654)
+
+1. Pause the download queue in Mihon. In RSAF, open **Performance and cache** and wait for **Uploading** to reach zero before updating the APK in place. Keep the app installed to preserve pending bytes and folder grants.
+2. If RSAF reports `conflict-copy`, compare the protected file’s path with the affected chapter. Follow [conflict recovery](#reconcile-a-verified-conflict-copy) for a matching file. A numbered `.tmp` file can be a partial download. Its name or presence alone cannot establish that the image is complete.
+3. With transfers enabled in RSAF, resume the chapter in Mihon. Check that it leaves the queue. With **Save as CBZ** enabled, open the final `.cbz` at the series level after RSAF finishes uploading. In folder mode, look for the final chapter folder without the `_tmp` suffix.
+
 ## Resolve an interrupted local write
 
 If you used an alias on an older build, an existing pending item may appear under the underlying remote’s name. Older builds sometimes stored data from both connections together. If RSAF cannot identify which connection owns those bytes, use **Recover local writes → Export copy**, verify the file, and put it in the intended folder. A single direct Drive connection serving two reader subfolders uses one cache owner.

@@ -1083,6 +1083,13 @@ func RbDocListDir(doc string, errOut *RbError) *RbDirEntryList {
 
 	for _, fi := range fis {
 		entry := newDirEntry(fi, doc, true)
+		// Reader apps count directory children to decide when a chapter is complete.
+		// Drive can mark its own parked, empty first-write reservation in listing metadata.
+		if file, ok := fi.(*vfs.File); ok && entry.Size == 0 {
+			if r, ok := file.DirEntry().(interface{ IsParkedReservation(string) bool }); ok && r.IsParkedReservation(entry.Name) {
+				continue
+			}
+		}
 		entries = append(entries, entry)
 	}
 

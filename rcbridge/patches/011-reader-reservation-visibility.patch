@@ -1,0 +1,132 @@
+diff --git a/backend/drive/drive.go b/backend/drive/drive.go
+--- a/backend/drive/drive.go
++++ b/backend/drive/drive.go
+@@ -907,11 +907,12 @@
+ // Object describes a drive object
+ type Object struct {
+ 	baseObject
+-	url        string // Download URL of this object
+-	md5sum     string // md5sum of the object
+-	sha1sum    string // sha1sum of the object
+-	sha256sum  string // sha256sum of the object
+-	v2Download bool   // generate v2 download link ondemand
++	url               string // Download URL of this object
++	md5sum            string // md5sum of the object
++	sha1sum           string // sha1sum of the object
++	sha256sum         string // sha256sum of the object
++	v2Download        bool   // generate v2 download link ondemand
++	parkedReservation bool   // verified private marker on an empty first-write reservation
+ }
+ 
+ // Directory describes a drive directory
+@@ -1579,7 +1580,7 @@
+ 
+ // getFileFields gets the fields for a normal file Get or List
+ func (f *Fs) getFileFields(ctx context.Context) (fields googleapi.Field) {
+-	fields = partialFields
++	fields = reservationFields
+ 	if f.opt.AuthOwnerOnly {
+ 		fields += ",owners"
+ 	}
+@@ -1609,11 +1610,12 @@
+ 		}
+ 	}
+ 	o := &Object{
+-		url:        fmt.Sprintf("%sfiles/%s?alt=media", f.svc.BasePath, actualID(info.Id)),
+-		md5sum:     strings.ToLower(info.Md5Checksum),
+-		sha1sum:    strings.ToLower(info.Sha1Checksum),
+-		sha256sum:  strings.ToLower(info.Sha256Checksum),
+-		v2Download: f.opt.V2DownloadMinSize != -1 && info.Size >= int64(f.opt.V2DownloadMinSize),
++		parkedReservation: isParkedReservation(info),
++		url:               fmt.Sprintf("%sfiles/%s?alt=media", f.svc.BasePath, actualID(info.Id)),
++		md5sum:            strings.ToLower(info.Md5Checksum),
++		sha1sum:           strings.ToLower(info.Sha1Checksum),
++		sha256sum:         strings.ToLower(info.Sha256Checksum),
++		v2Download:        f.opt.V2DownloadMinSize != -1 && info.Size >= int64(f.opt.V2DownloadMinSize),
+ 	}
+ 	o.baseObject, err = f.newBaseObject(ctx, remote, info)
+ 	if err != nil {
+diff --git a/backend/drive/safe_reservation.go b/backend/drive/safe_reservation.go
+--- a/backend/drive/safe_reservation.go
++++ b/backend/drive/safe_reservation.go
+@@ -82,6 +82,18 @@
+ 	return v.Id == id && v.AppProperties[reservationProperty] == id && v.Size == 0 && strings.EqualFold(v.Md5Checksum, fmt.Sprintf("%x", md5.Sum(nil)))
+ }
+ 
++// A parked first-write reservation remains visible to Drive and to the integrity
++// checks. Android reader apps can omit this internal entry from directory listings.
++func isParkedReservation(info *driveapi.File) bool {
++	stage := info.AppProperties[promotionProperty]
++	return stage != "" && stage != info.Id && info.Id != "" && !info.Trashed &&
++		info.Name == ".rsaf-empty-"+info.Id && emptyReservation(info, info.Id)
++}
++
++func (o *Object) IsParkedReservation(name string) bool {
++	return o.parkedReservation && name == ".rsaf-empty-"+o.id
++}
++
+ func (f *Fs) SafeOwnsEmpty(ctx context.Context, id, name, fingerprint string) (bool, error) {
+ 	v, err := f.reservationInfo(ctx, id)
+ 	if err != nil {
+diff --git a/backend/drive/safe_reservation_test.go b/backend/drive/safe_reservation_test.go
+--- a/backend/drive/safe_reservation_test.go
++++ b/backend/drive/safe_reservation_test.go
+@@ -50,7 +50,7 @@
+ 				if key == "files" {
+ 					var out driveapi.FileList
+ 					for _, v := range files {
+-						if !v.Trashed && strings.Contains(r.URL.Query().Get("q"), "name='"+v.Name+"'") {
++						if !v.Trashed && (!strings.Contains(r.URL.Query().Get("q"), "name=") || strings.Contains(r.URL.Query().Get("q"), "name='"+v.Name+"'")) {
+ 							out.Files = append(out.Files, v)
+ 						}
+ 					}
+@@ -141,6 +141,16 @@
+ 				require.Equal(t, tc.guarded, files[base].Trashed)
+ 				if !tc.guarded {
+ 					require.Equal(t, ".rsaf-empty-"+base, files[base].Name)
++					// A fresh Drive listing must keep the raw object available, while
++					// SAF can exclude it without fetching metadata for each page.
++					entries, err := f.List(ctx, "")
++					require.NoError(t, err)
++					require.Len(t, entries, 2)
++					for _, e := range entries {
++						o := e.(*Object)
++						require.Equal(t, o.ID() == base, o.IsParkedReservation(path.Base(o.Remote())))
++					}
++					require.Contains(t, string(f.getFileFields(ctx)), "appProperties")
+ 				}
+ 			}
+ 		})
+@@ -180,3 +190,32 @@
+ 		})
+ 	}
+ }
++
++func TestIdentifyParkedReservation(t *testing.T) {
++	const id = "original-id"
++	const parked = ".rsaf-empty-" + id
++	for _, tc := range []struct {
++		name, title, reservation, stage, contents, checksum string
++		want                                                bool
++	}{
++		{name: "verified empty backup", title: parked, reservation: id, stage: "payload-id", want: true},
++		{name: "user-created empty file", title: parked},
++		{name: "unpromoted empty file", title: parked, reservation: id},
++		{name: "different object marker", title: parked, reservation: "other-id", stage: "payload-id"},
++		{name: "different filename", title: ".rsaf-empty-other", reservation: id, stage: "payload-id"},
++		{name: "original filename", title: "001.tmp", reservation: id, stage: "payload-id"},
++		{name: "externally edited", title: parked, reservation: id, stage: "payload-id", contents: "edited"},
++		{name: "unverified bytes", title: parked, reservation: id, stage: "payload-id", checksum: "unknown"},
++		{name: "copied markers", title: parked, reservation: id, stage: id},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			sum := fmt.Sprintf("%x", md5.Sum([]byte(tc.contents)))
++			if tc.checksum != "" {
++				sum = tc.checksum
++			}
++			file := &driveapi.File{Id: id, Name: tc.title, Size: int64(len(tc.contents)), Md5Checksum: sum,
++				AppProperties: map[string]string{reservationProperty: tc.reservation, promotionProperty: tc.stage}}
++			require.Equal(t, tc.want, isParkedReservation(file))
++		})
++	}
++}

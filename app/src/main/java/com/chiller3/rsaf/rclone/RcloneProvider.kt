@@ -393,18 +393,10 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
 
     private lateinit var prefs: Preferences
     private lateinit var notifications: Notifications
-    // Because it is impossible to make close() blocking, we can't force the client app to wait for
-    // file uploads to complete. This causes a problem with the design pattern where a file is
-    // initially written to a temp file and then renamed when complete. The rename can happen while
-    // the VFS file is still open, which rclone does not properly support. Instead, we'll track
-    // which files are open and block certain operations, like file renaming. We also do this for
-    // file copies and moves because those operations happen at the FS layer and can't see pending
-    // uploads in the VFS layer.
-    //
-    // Note that this is not implementing a full-blown locking system to keep all VFS operations
-    // consistent. It is just a dumb workaround to make some common file access patterns work. A
-    // client app can absolutely still shoot itself in the foot.
-    private val inUseTracker = VfsNode()
+    // The client can rename a temporary file before Android delivers its proxy release or
+    // the background thread closes the native handle. Track each descriptor until native close.
+    private val descriptorMonitor = Object()
+    private val openDescriptors = mutableSetOf<ProxyFd>()
     private val thumbnailTaskPool =
         Executors.newFixedThreadPool(Runtime.getRuntime().availableProcessors())
 
@@ -416,16 +408,19 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         }
     }
 
-    private fun waitUntilUploadsDone(documentId: String) {
+    private fun waitForSourceDescriptors(documentId: String, includeReaders: Boolean = false) {
         val path = splitComponents(documentId)
-
-        val deadline = SystemClock.elapsedRealtime() + 1_500
-        synchronized(inUseTracker) {
-            while (inUseTracker.contains(path)) {
-                val remaining = deadline - SystemClock.elapsedRealtime()
-                if (remaining <= 0) throw ErrnoException("File is still open for writing", OsConstants.EBUSY)
-                @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
-                (inUseTracker as Object).wait(remaining)
+        val started = SystemClock.elapsedRealtime()
+        synchronized(descriptorMonitor) {
+            while (true) {
+                val matching = openDescriptors.filter { (includeReaders || it.isWrite) && it.components.startsWith(path) }
+                if (matching.isEmpty()) return
+                // A client can still be using its descriptor. Allow more time for a rename only
+                // once Android has released every matching descriptor and local close is underway.
+                val timeout = if (includeReaders && matching.all { it.released }) 30_000L else 1_500L
+                val remaining = started + timeout - SystemClock.elapsedRealtime()
+                if (remaining <= 0) throw ErrnoException("File is still in use", OsConstants.EBUSY)
+                descriptorMonitor.wait(remaining)
             }
         }
     }
@@ -992,7 +987,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         val (remote, config) = remoteConfigForDocument(documentId)
         enforceNotBlocked(remote, config)
 
-        waitUntilUploadsDone(documentId)
+        waitForSourceDescriptors(documentId, includeReaders = true)
 
         // The displayName will include the extension because our queryDocument() exposes it
         val (parent, _) = splitPath(documentId)
@@ -1112,7 +1107,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             enforceNotBlocked(remote, config)
         }
 
-        waitUntilUploadsDone(sourceDocumentId)
+        waitForSourceDescriptors(sourceDocumentId)
 
         return RemoteDocuments.toPublic(copyOrMove(sourceDocumentId, targetParentDocumentId, true))
     }
@@ -1132,7 +1127,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             enforceNotBlocked(remote, config)
         }
 
-        waitUntilUploadsDone(sourceDocumentId)
+        waitForSourceDescriptors(sourceDocumentId)
 
         return copyOrMove(sourceDocumentId, targetParentDocumentId, false).also {
             revokeDocumentPermission(publicSourceDocumentId)
@@ -1143,12 +1138,14 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         private val ioThread: HandlerThread,
         private val documentId: String,
         private val initialSize: Long,
-        private val isWrite: Boolean,
+        val isWrite: Boolean,
     ) : ProxyFileDescriptorCallback() {
         private val callerUid = android.os.Binder.getCallingUid()
         private var observedRead = false
         @Volatile private var opened: RbFile? = null
-        private var released = false
+        val components by lazy { splitComponents(documentId) }
+        var released = false
+            private set
         private val handle: RbFile get() = opened ?: throw ErrnoException("proxy", OsConstants.EBADF)
 
         @Synchronized fun open(flags: Int) {
@@ -1156,7 +1153,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             val error = RbError()
             opened = Rcbridge.rbDocOpen(documentId, flags.toLong(), FILE_PERMS.toLong(), error)
                 ?: throw error.toException("rbDocOpen")
-            markUsed()
+            synchronized(descriptorMonitor) { openDescriptors.add(this) }
             val context = context!!
             try {
                 if (isWrite) UploadRecoveryJob.enqueue(context)
@@ -1227,7 +1224,10 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
 
         @Synchronized override fun onRelease() {
             if (released) return
-            released = true
+            synchronized(descriptorMonitor) {
+                released = true
+                descriptorMonitor.notifyAll()
+            }
             if (opened == null) {
                 ioThread.quitSafely()
                 return
@@ -1260,14 +1260,24 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             if (isWrite) {
                 VfsCache.syncUploadIncrement(remote)
 
-                if (Permissions.isInhibitingBatteryOpt(context)) {
-                    // Mark this file as uploading instead of open.
-                    KeepAliveService.start(context, -1, +1)
+                try {
+                    if (Permissions.isInhibitingBatteryOpt(context)) KeepAliveService.start(context, -1, +1)
+                } catch (e: RuntimeException) {
+                    // A rejected service start must still let the native writer seal its data.
+                    Log.w(TAG, "Background transfer scheduling is unavailable", e)
                 }
             }
 
             val error = RbError()
-            if (!handle.close(error)) {
+            val closed = try {
+                handle.close(error)
+            } finally {
+                synchronized(descriptorMonitor) {
+                    openDescriptors.remove(this)
+                    descriptorMonitor.notifyAll()
+                }
+            }
+            if (!closed) {
                 val exception = error.toException("RbFile.close")
 
                 // This method is not supposed to throw.
@@ -1296,112 +1306,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
 
                 KeepAliveService.start(context, adjOpen, adjUploading)
             }
-
-            markUnused()
-
             debugLog("onReleaseBackground() complete")
-        }
-
-        private fun markUsed() {
-            if (isWrite) {
-                synchronized(inUseTracker) {
-                    debugLog("markUsed()")
-
-                    inUseTracker.add(splitComponents(documentId))
-                }
-            }
-        }
-
-        private fun markUnused() {
-            if (isWrite) {
-                synchronized(inUseTracker) {
-                    debugLog("markUnused()")
-
-                    inUseTracker.remove(splitComponents(documentId))
-
-                    @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
-                    (inUseTracker as Object).notifyAll()
-                }
-            }
-        }
-    }
-
-    private class VfsNode {
-        // Number of times this node was added as a leaf.
-        private var count: Int = 0
-        private val children = HashMap<String, VfsNode>()
-
-        fun contains(components: List<String>): Boolean {
-            var node = this
-
-            for (component in components) {
-                node = node.children[component] ?: return false
-            }
-
-            return true
-        }
-
-        fun add(components: List<String>) {
-            var node = this
-
-            for (component in components) {
-                node = node.children[component] ?: run {
-                    val child = VfsNode()
-                    node.children[component] = child
-                    child
-                }
-            }
-
-            node.count += 1
-        }
-
-        fun remove(components: List<String>) {
-            if (components.isEmpty()) {
-                return
-            }
-
-            val nodes = mutableListOf<Pair<String?, VfsNode>>(null to this)
-
-            for (component in components) {
-                val (_, parent) = nodes.last()
-                val child = parent.children[component] ?: return
-                nodes.add(component to child)
-            }
-
-            val lastNode = nodes.last().second
-            if (lastNode.count > 0) {
-                lastNode.count -= 1
-                if (lastNode.count > 0) {
-                    return
-                }
-            }
-
-            for ((childItem, parentItem) in nodes.asReversed().windowed(2)) {
-                val (childName, childNode) = childItem
-                val (_, parentNode) = parentItem
-
-                if (childNode.children.isEmpty() && childNode.count == 0) {
-                    parentNode.children.remove(childName)
-                } else {
-                    break
-                }
-            }
-        }
-
-        private fun toString(builder: StringBuilder, depth: Int) {
-            for ((name, node) in children.entries.sortedBy { it.key }) {
-                builder.append("  ".repeat(depth))
-                builder.append(name)
-                builder.append(" (count: ")
-                builder.append(node.count)
-                builder.append(")\n")
-
-                node.toString(builder, depth + 1)
-            }
-        }
-
-        override fun toString(): String = buildString {
-            toString(this, 0)
         }
     }
 
