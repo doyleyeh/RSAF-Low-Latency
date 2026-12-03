@@ -1,0 +1,57 @@
+diff --git a/vfs/vfscache/cache.go b/vfs/vfscache/cache.go
+--- a/vfs/vfscache/cache.go
++++ b/vfs/vfscache/cache.go
+@@ -175,18 +175,7 @@
+ func (c *Cache) WaitForReadShutdown() {
+ 	<-c.cleanerDone
+ 	c.readGraces.Range(func(key, _ any) bool {
+-		item := key.(*Item)
+-		item.mu.Lock()
+-		if item.graceTimer != nil {
+-			item.graceTimer.Stop()
+-			item.closeAfterGraceLocked()
+-		}
+-		// An already running callback drops item.mu to join its downloaders.
+-		closing := item.closing
+-		item.mu.Unlock()
+-		if closing != nil {
+-			<-closing
+-		}
++		key.(*Item).drainReadGrace()
+ 		return true
+ 	})
+ }
+@@ -536,6 +525,7 @@
+ 	if item == nil {
+ 		return false
+ 	}
++	item.drainReadGrace()
+ 	return item.remove("file deleted")
+ }
+ 
+diff --git a/vfs/vfscache/item.go b/vfs/vfscache/item.go
+--- a/vfs/vfscache/item.go
++++ b/vfs/vfscache/item.go
+@@ -837,6 +837,22 @@
+ 	return item._actualClose(storeFn, syncWriteBack)
+ }
+ 
++// drainReadGrace waits for the last reader to finish saving its metadata before
++// this entry is removed or its namespace is reused by a replacement cache.
++func (item *Item) drainReadGrace() {
++	item.mu.Lock()
++	if item.graceTimer != nil {
++		item.graceTimer.Stop()
++		item.closeAfterGraceLocked()
++	}
++	// An already running callback drops item.mu to join its downloaders.
++	closing := item.closing
++	item.mu.Unlock()
++	if closing != nil {
++		<-closing
++	}
++}
++
+ // closeAfterGrace is called by the grace timer to perform the actual close.
+ //
+ // Grace period only applies to non-dirty files, so storeFn (only
