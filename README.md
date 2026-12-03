@@ -3,23 +3,37 @@
 
 [繁體中文](README.zh-TW.md)
 
-RSAF makes a cloud library available in Android’s system file picker. Mihon can open chapter archives there, and EhViewer can read and save individual gallery pages. On a direct Google Drive connection, r24 lets you choose how files are uploaded and whether RSAF fetches upcoming numbered images before the reader opens them.
+RSAF puts rclone storage connections in Android’s system file picker. An app can open a document, save an export or use a folder through the Storage Access Framework (SAF). Look for **Open**, **Save as**, **Export** or **Choose folder** showing the Android picker’s storage locations. A feature that requires a filesystem path such as `/storage/emulated/0` needs local storage.
 
-This fork of [RSAF v4.18](https://github.com/chenxiaolong/RSAF/tree/v4.18) uses rclone v1.76.0, supports Android 9 and newer, and installs alongside upstream RSAF. The walkthrough covers [Mihon 0.21.3](https://github.com/mihonapp/mihon/releases/tag/v0.21.3) and [stock EhViewer 2.0.2.9](https://github.com/xiaojieonly/Ehviewer_CN_SXJ/releases/tag/2.0.2.9).
+Upstream RSAF already provides the picker integration and rclone backends. This fork adds Google Drive sign-in on the phone and, for direct Drive connections, configurable read-cache profiles that reuse downloaded byte ranges, optional prefetch of numbered images, and a choice between ordinary uploads and managed writes with verification and recovery. It uses rclone v1.76.0, supports Android 9 and newer, and installs alongside upstream. [Upstream RSAF v4.18](https://github.com/chenxiaolong/RSAF/tree/v4.18)
 
 [App homepage](https://doyleyeh.github.io/projects/rsaf-low-latency/) · [Privacy policy](https://doyleyeh.github.io/projects/rsaf-low-latency/privacy/) · [Terms of service](https://doyleyeh.github.io/projects/rsaf-low-latency/terms/)
 
-## Connect a library
+## Which features fit your app?
 
-For a test install, open a successful run for the source revision you want and download the `rsaf-low-latency-…` artifact under **Artifacts**. Unzip it and choose the debug APK for your phone, usually ARM64. GitHub requires sign-in to download workflow artifacts. For an in-place update, use an APK with the same package name and signing certificate as your installed app. [Android builds](https://github.com/doyleyeh/RSAF-Low-Latency/actions/workflows/ci.yml)
+| What the app does | What RSAF can do |
+|---|---|
+| Edits documents or exports backups | A new export can use either upload mode. If the app repeatedly saves the same document, stock uploads can overwrite an intervening edit. Managed uploads check the existing file and preserve the new bytes if a replacement cannot be verified. |
+| Browses or organizes files | A SAF file manager can list folders and request create, rename, copy, move or delete operations where the backend supports them. Deleting a cloud file here can delete it in Drive. |
+| Reads a sequence of separate images | After the same app lists a folder and reads the beginning of three consecutive numbered files, RSAF can fetch upcoming images. For example, `001.webp` through `003.webp` can warm `004.webp`. |
+| Opens a ZIP or CBZ archive | The app sees one file and can seek within it. Full read caching can reuse previously fetched byte ranges. The app controls when to open the next archive. |
 
-1. Install an APK built from this project. In RSAF, tap **Remotes → Connect Google Drive**, give the connection a name, choose your Google account and approve access. You can enter a Drive folder ID to expose just your library. Phone sign-in requires the APK’s package and signing certificate to be registered with Google. You can also import an authorized desktop rclone configuration. [Drive setup](docs/SETUP.md)
-2. **Mihon.** Choose **Select a folder** during setup, or **More → Settings → Data and storage → Storage location**. In Android’s picker, select the RSAF connection and its `Mihon` folder, then **Use this folder → Allow**. To try a chapter, put a CBZ in `Mihon/local/Series name/` and open it in **Browse → Sources → Local source**.
-3. **EhViewer.** Open the navigation drawer and choose **Settings → Download → Download location → Document**. In Android’s picker, select the connection and its `EhViewer` folder, then **Use this folder → Allow**. For an existing gallery collection, choose **Settings → Download → Restore download items**. [Reader walkthrough](docs/USER_GUIDE.md)
+Image prefetch accepts JPEG, PNG, WebP, GIF and AVIF files up to 5 MiB each. It waits for a stable, validated, unmetered network and enabled transfers. A cache can contain only part of a file. Keep a local copy of anything you need to open fully offline. [Read caching and prefetch](docs/PROFILES.md)
+
+<a id="connect-a-library"></a>
+
+## Connect storage and try a file
+
+For a test install, sign in to GitHub, open a successful build and download its `rsaf-low-latency-…` artifact. Unzip it and install the debug APK for your phone, usually ARM64. An in-place update requires the same package name and signing certificate. [Android builds](https://github.com/doyleyeh/RSAF-Low-Latency/actions/workflows/ci.yml)
+
+1. **Connect Drive.** Tap **Remotes → Connect Google Drive**, name the connection, choose your account and approve access. An optional folder ID limits what RSAF exposes. Phone sign-in requires a registered APK package and signing certificate. You can also import an authorized desktop rclone configuration. [Drive setup](docs/SETUP.md)
+2. **Open a file.** In your app, choose **Open**. Select the RSAF connection from the Android picker’s side menu, then a file your app supports. If you see only a photo gallery, look for **Browse** or **Files**. To browse from RSAF itself, tap the connection name and **Open remote**.
+3. **Save and verify.** Choose **Save as** or **Export**, select the connection and save a small test file under a new name. An app that imports a private copy may require an explicit export for later edits. Open the saved file independently in Drive on the web or another device and check its contents. The save dialog can close before the upload finishes.
+4. **Grant a folder.** Choose **Select folder** or **Backup location**, open a dedicated subfolder and tap **Use this folder → Allow**. Each app needs its own grant and can retain it by requesting persistent permission. [RSAF user guide](docs/USER_GUIDE.md) · [Android document access](https://developer.android.com/training/data-storage/shared/documents-files)
 
 ## Choose how Drive writes and prefetch work
 
-On RSAF’s main screen, tap your connection name under **Remotes**, then scroll to **Behavior**. The **Use Drive performance profile** switch selects the upload mode for every app using that connection. Turning it off reveals **Prefetch images with stock uploads**. Each successful change saves immediately. These controls require a direct `drive` connection with **Allow external app access** enabled.
+Open **Remotes → your connection name → Behavior**. **Use Drive performance profile** selects the upload mode for every app on that connection. Turning it off reveals **Prefetch images with stock uploads**. Each change saves immediately. These switches require a direct `drive` connection with **Allow external app access** enabled.
 
 | Setup | Use Drive performance profile (connection) | Prefetch images with stock uploads (connection) | Enable speculative image prefetch (global) |
 |---|---|---|---|
@@ -28,28 +42,31 @@ On RSAF’s main screen, tap your connection name under **Remotes**, then scroll
 | ③ Managed uploads with image prefetch | On | Hidden | On, window 1–5 |
 | ④ Managed uploads without image prefetch (fresh install default) | On | Hidden | Off, or window 0 |
 
-For **①**, turn off **Use Drive performance profile**, then turn off **Prefetch images with stock uploads** when it appears. This selects stock-style writes in this fork. To run the original RSAF app itself, install upstream v4.18 separately. For **②–④**, change the global controls under **Configuration → Performance and cache**. Choose a preset, set **Enable speculative image prefetch** and **Image prefetch window (0 disables)**, then tap **Apply profile**. The global setting affects every eligible connection. **Balanced** starts with a 2 GiB cache target and two managed uploads, **Low Latency** with 5 GiB and three, and **Storage Saver** with 512 MiB and one. [Profile settings](docs/PROFILES.md)
+For **①**, turn off both connection switches, starting with **Use Drive performance profile**. For the global column, open **Configuration → Performance and cache**, choose a preset, set **Enable speculative image prefetch** and **Image prefetch window (0 disables)**, then tap **Apply profile**. This affects every eligible connection. [Presets and cache budgets](docs/PROFILES.md)
 
-Switching a connection’s mode requires open files and protected pending work **across the app** to be settled. Close readers using RSAF, let transfers finish and review remaining recovery items. To give Mihon and EhViewer different upload modes at the same time, configure two separately named direct Drive connections and select the appropriate folder in each reader. Each app needs its own Android folder grant for the connection it uses.
+Before changing upload mode, close files, finish transfers and resolve protected work **across RSAF**. For different modes in two apps, create two named direct Drive connections and select one in each app.
 
-**What the reader sees.** Stock uploads use ordinary rclone writes. An overwrite can update the same Drive file ID and can replace another device’s intervening edit. Android’s `close()` can return before the upload finishes, and a subsequent rename can wait. With managed uploads, RSAF seals eligible completed writes in its private cache and verifies the Drive commit. A completed chapter can be readable from its final name on the same phone while the upload is pending. To check delivery in either mode, open the final file in Drive from another device.
-
-**What gets prefetched.** On a stable, validated, unmetered network with transfers enabled, RSAF can fetch upcoming images after the same app lists a directory and reads the beginning of three consecutive numbered image files. `001.webp`, `002.webp`, `003.webp` can warm `004.webp`. Supported formats are JPEG, PNG, WebP, GIF and AVIF, up to 5 MiB per file. This fits EhViewer galleries. A CBZ opens as one file, so Mihon can benefit from cached byte ranges within the archive. Loading pages from the next chapter is up to the reader. [Read caching and prefetch](docs/PROFILES.md)
+Stock uploads can overwrite the same Drive file ID. A rename after saving can wait for the upload. Managed uploads seal eligible completed writes in private storage and verify the Drive commit. Another app on the phone can sometimes open the final name before Drive receives it.
 
 ## Managed uploads, backups and recovery
 
 Under **Configuration → Performance and cache**, two optional actions apply to managed Drive connections.
 
-- **Add reader folder for replacement backups** selects an actual reader subfolder, such as `Mihon/downloads` or `EhViewer/download`. Select each folder separately. The connection root and the recovery directory are ineligible. Where Drive supports a guarded move, RSAF can keep the previous file in `.rsaf-recovery` at the connection root and publish the replacement under a new ID. Links and file-specific shares follow the old file. People with access to the recovery folder may see its contents.
-- **Test safe file replacement** uses a disposable subfolder to check whether Drive rejects a stale update to the same file ID. Resume transfers before running it. New files can upload without this test. RSAF checks separately whether it can safely move an old file into a selected folder’s replacement backup.
+- **Add reader folder for replacement backups** selects a subfolder where an app replaces files. Choose each folder separately, below the root and outside `.rsaf-recovery`. If Drive supports a guarded move, RSAF can keep the old file in `.rsaf-recovery` at the connection root and publish the new one under a new ID. Links and file-specific shares follow the old file. People with access to the recovery folder may see it.
+- **Test safe file replacement** checks whether Drive rejects a stale update to the same ID. Resume transfers and choose a disposable subfolder. New files can upload without the test. Moving old files to recovery has a separate check.
 
-If Drive has changed a file or contains duplicate names, a managed write may remain pending or leave a verified conflict copy. Compare the versions before choosing which to keep. **Recover local writes** exports the available bytes of an interrupted write. **Clear safe cache** reclaims eligible clean data on the phone. Old cloud backups can still occupy Drive space after a reader deletes a download. Check the final chapter or gallery before removing its matching backup. For an entire library you need offline, keep a separate local copy. [Recovery guide](docs/TROUBLESHOOTING.md) · [Known limitations](docs/LIMITATIONS.md)
+If a file changed on Drive or several objects share its name, a managed write may remain pending or leave a verified conflict copy. Compare the versions before choosing which to keep. **Recover local writes** exports the available bytes of an interrupted write. **Clear safe cache** reclaims eligible clean data on the phone. Cloud backups continue to use Drive space until removed. Check the final file before removing its corresponding backup. [Recovery guide](docs/TROUBLESHOOTING.md)
 
 ## r24 limitations and validation
 
-- **Backup folders after switching modes.** If RSAF started from a cold launch while a connection used stock uploads, switching back to managed uploads can leave its saved backup folders inactive. Open **Performance and cache** and check for **Disable replacement backups for …** next to the intended path. If it is missing, use **Add reader folder for replacement backups** to select it again.
-- **Custom cache mode.** An explicit `vfs_cache_mode=off`, `minimal` or `writes` can leave **Use Drive performance profile** looking enabled while the reader fails to open the connection. Under the connection’s **Behavior → Custom VFS options**, remove the `vfs_cache_mode` override or set it to `full`, then choose **Save and reload**. This also makes the stock-upload prefetch switch available when managed uploads are off.
-- **Device checks.** On an Android 15 emulator with a controlled Drive service, an independent reader read three numbered images and then opened the prefetched fourth image without another media request. An ordinary overwrite kept its Drive ID. Physical Galaxy S23 Ultra checks covered r24 installation, stock uploads with prefetch configured, reader grants and queue state. Real-Drive reading speed, a full r24 managed run in both readers on the phone, and a real-Drive upload resumed after reboot still need separate measurements. [Validation scope and limitations](docs/LIMITATIONS.md)
+- **Backup folders after switching modes.** Starting RSAF with stock uploads, then switching back to managed uploads, can leave saved backup folders inactive. In **Performance and cache**, check for **Disable replacement backups for …** next to the intended path. If missing, select it again with **Add reader folder for replacement backups**.
+- **Custom cache mode.** With `vfs_cache_mode=off`, `minimal` or `writes`, the managed switch can appear enabled while the connection fails to open. In **Behavior → Custom VFS options**, remove the override or set it to `full`, then **Save and reload**. This also enables the stock-upload prefetch option when managed uploads are off.
+- **Device checks.** On an Android 15 emulator with a controlled Drive service, an independent SAF client opened a prefetched fourth image without another media request, and an ordinary overwrite kept its Drive ID. Galaxy S23 Ultra checks covered r24 installation, the configured upload and prefetch mode, folder grants and queue state. Real-Drive speed, a full r24 managed run on that phone and delivery of a real pending upload after reboot still need separate measurements. [Validation scope and limitations](docs/LIMITATIONS.md)
+
+### Optional examples from reader testing
+
+- **Mihon 0.21.3** uses **More → Settings → Data and storage → Storage location** to select a folder. A CBZ under `Mihon/local/Series name/` can be opened in **Browse → Sources → Local source**. [Mihon version used](https://github.com/mihonapp/mihon/releases/tag/v0.21.3)
+- **EhViewer 2.0.2.9** opens the system picker from **Settings → Download → Download location → Document**. For an existing gallery, use **Restore download items** after granting its parent folder. [EhViewer version used](https://github.com/xiaojieonly/Ehviewer_CN_SXJ/releases/tag/2.0.2.9) · [Step-by-step reader examples](docs/USER_GUIDE.md#optional-examples-for-mihon-and-ehviewer)
 
 ## Build from source
 
@@ -70,4 +87,4 @@ For a bug report, include the RSAF revision, Android version and steps to reprod
 
 ## Credits and licenses
 
-Andrew Gunnerson created RSAF and dedicated it to his cat [Meow-Meow](https://github.com/chenxiaolong/RSAF/tree/v4.18#dedication). The Android application and its changes use [GPL-3.0-only](LICENSE). [rclone uses the MIT license](https://rclone.org/licence/). Independently authored guides and standalone tools marked `SPDX-License-Identifier: MIT` use the [MIT license](LICENSES/MIT.txt). Dependencies retain their respective licenses and notices. EhViewer is a separately installed Android app.
+Andrew Gunnerson created RSAF and dedicated it to his cat [Meow-Meow](https://github.com/chenxiaolong/RSAF/tree/v4.18#dedication). The Android application and its changes use [GPL-3.0-only](LICENSE). [rclone uses the MIT license](https://rclone.org/licence/). Independently authored guides and standalone tools marked `SPDX-License-Identifier: MIT` use the [MIT license](LICENSES/MIT.txt). Dependencies retain their respective licenses and notices.
