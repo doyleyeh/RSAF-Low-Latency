@@ -46,8 +46,8 @@
     <string name="reader_backup_add">Add reader folder for replacement backups</string>
     <string name="reader_backup_hint">For selected folders, RSAF can move the previous file to .rsaf-recovery at the Drive connection root before publishing a verified replacement. Links and file-specific permissions stay with the old file. Anyone with access to the backup folder may see it.</string>
     <string name="reader_backup_disable">Disable replacement backups for %1$s</string>
-    <string name="drive_replacement_hint">Choose a disposable subfolder of this app’s Drive remote. The test creates a synthetic file and checks whether Drive rejects a competing edit.</string>
-    <string name="drive_replacement_verified">Drive rejected the stale edit and preserved the newer bytes. Conditional replacement is enabled for this remote.</string>
+    <string name="drive_replacement_hint">Choose a disposable subfolder on this Drive connection. RSAF creates a test file to check whether Drive rejects a stale in-place update.</string>
+    <string name="drive_replacement_verified">Drive rejected the stale edit and preserved the newer bytes. Verified in-place updates are enabled for this connection.</string>
     <string name="drive_replacement_wrong_provider">Choose a test subfolder in this app’s Google Drive remote.</string>
-    <string name="drive_replacement_unverified">The replacement test could not verify protection. Existing changed files will continue to use conflict handling.</string>
+    <string name="drive_replacement_unverified">Drive did not confirm that an in-place update is safe. In selected reader folders, RSAF also checks whether it can move the old file to recovery before publishing the new one.</string>
 </resources>

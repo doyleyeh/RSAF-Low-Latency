@@ -55,6 +55,8 @@ The finished file can have a different Drive file ID from the empty one. If you 
 
 Under the default policy, when Drive cannot safely update an existing binary, RSAF preserves the original and writes the local version to a sibling with `(conflict …)` in its name. For a folder with replacement backups enabled, also check `.rsaf-recovery` at the connection root. It can contain the staged local version or the previous remote revision. The dashboard can continue to show a pending write for the intended filename. Subsequent edits may be refused while the entry is protected.
 
+If Drive later passes the guarded move test, RSAF can finish a previously staged replacement in a selected reader folder. It verifies the original ID and revision and checks the staged copy before moving either file. A removed staging file, a newer independent revision, or another file occupying the final name still requires review.
+
 **`preserved-source` after a page rename.** If Drive cannot confirm a safe move of the old partial, RSAF can still publish a verified page at a vacant final filename in a selected reader folder. The old `.tmp` remains on Drive, and the reader can reopen the finished page. Compare both in Drive. To retain the partial, move it outside the chapter, then choose **Retry failed uploads**. RSAF verifies the finished file again before clearing the pending entry. `source-changed` means that the original partial changed independently. Keep that revision for review.
 
 1. Close open files, pause background transfers, wait for active uploads to finish, and export the complete local recovery file to a destination outside RSAF. Keep independent copies of both versions you want to retain. A partial recovery export cannot complete this procedure.

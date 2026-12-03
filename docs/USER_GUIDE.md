@@ -103,6 +103,8 @@ When a reader saves a file to a managed Drive remote, RSAF buffers the bytes in 
 
 For a resumed page, the reader may finish `001.tmp` and rename it to `001.png`. If Drive cannot verify moving the old partial, RSAF can publish the completed image at the vacant final name and keep the original partial on Drive. The dashboard reports `preserved-source` until that partial has been moved or removed and the final file has been verified again.
 
+The same protection covers a completed `Chapter.cbz_tmp` that Mihon renames to `Chapter.cbz`. If an upload reply was lost, RSAF can publish the completed file under its final name after it verifies its own original upload. For a same-name save such as EhViewer's `.ehviewer`, RSAF needs Drive to enforce either a conditional content update or a conditional move of the old file. If neither can be verified, the old file keeps its name and RSAF retains the new bytes for recovery. File length and displayed timestamps cannot distinguish two saves of the same reading position file.
+
 When Mihon asks to remove a working folder while one of its pages is already uploading, the finished CBZ remains readable. In a selected reader folder, RSAF can verify the pages and move that working directory into `.rsaf-recovery`. This can leave a second copy of the chapter's pages. After checking the CBZ, you can remove the matching backup in Drive.
 
 | Adjustable field | What it changes |
