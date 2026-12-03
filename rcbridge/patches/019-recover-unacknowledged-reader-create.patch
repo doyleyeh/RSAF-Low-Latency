@@ -1,0 +1,292 @@
+diff --git a/vfs/vfscache/local_rename.go b/vfs/vfscache/local_rename.go
+index 7356b95..7959871 100644
+--- a/vfs/vfscache/local_rename.go
++++ b/vfs/vfscache/local_rename.go
+@@ -437,6 +437,9 @@ func (c *Cache) HiddenRenameSource(entry fs.DirEntry) bool {
+ 	case id.ID() == info.BaseID && info.BaseRevision > 0:
+ 		return matchesOriginal(c.ctx, obj, info)
+ 	case id.ID() == info.CommitID && info.Submitted != nil:
++		if drive, ok := obj.(interface{ ReaderBaseVersion() int64 }); ok && !info.FinishSource && info.RenameFrom != "" && drive.ReaderBaseVersion() != 1 {
++			return false
++		}
+ 		return matchingPayload(c.ctx, obj, info.Submitted.Size, info.Submitted.MD5)
+ 	case info.PendingEmpty != nil && id.ID() == info.PendingEmpty.ID:
+ 		return obj.Size() == 0 && obj.ModTime(c.ctx).Truncate(time.Millisecond).Equal(info.PendingEmpty.ModTime.Truncate(time.Millisecond))
+diff --git a/vfs/vfscache/safe_write.go b/vfs/vfscache/safe_write.go
+index d1cc9bd..c6eb20d 100644
+--- a/vfs/vfscache/safe_write.go
++++ b/vfs/vfscache/safe_write.go
+@@ -290,10 +290,10 @@ func (item *Item) safeCommit(ctx context.Context, payload fs.Object) (result fs.
+ 		return item.commitAt(ctx, backend, name, payload, sum)
+ 	}
+ 	var o fs.Object
++	if preserveSource {
++		return item.publishSeparateFinal(ctx, backend, from, name, payload, sum, nil)
++	}
+ 	if finish {
+-		if preserveSource {
+-			return item.publishSeparateFinal(ctx, backend, from, name, payload, sum)
+-		}
+ 		mover, ok := item.c.fremote.(verifiedMoveBackend)
+ 		if !ok {
+ 			return nil, errors.New("cannot replay a verified Drive rename")
+@@ -301,7 +301,7 @@ func (item *Item) safeCommit(ctx context.Context, payload fs.Object) (result fs.
+ 		if moveID == "" {
+ 			o, err = item.commitAt(ctx, backend, from, payload, sum)
+ 			if errors.Is(err, errSavedConflict) {
+-				return item.publishSeparateFinal(ctx, backend, from, name, payload, sum)
++				return item.publishSeparateFinal(ctx, backend, from, name, payload, sum, nil)
+ 			}
+ 			if err != nil {
+ 				return nil, err
+@@ -339,7 +339,7 @@ func (item *Item) safeCommit(ctx context.Context, payload fs.Object) (result fs.
+ 		}
+ 		var held interface{ UnsafeReaderRename() bool }
+ 		if moveRevision > 0 && errors.As(err, &held) && held.UnsafeReaderRename() && completedReaderName(from, name) && item.c.CanDeferReplace(from) {
+-			return item.publishSeparateFinal(ctx, backend, from, name, payload, sum)
++			return item.publishSeparateFinal(ctx, backend, from, name, payload, sum, nil)
+ 		}
+ 	} else {
+ 		mover, ok := item.c.fremote.(retargetBackend)
+@@ -354,6 +354,10 @@ func (item *Item) safeCommit(ctx context.Context, payload fs.Object) (result fs.
+ 		} else {
+ 			o, err = mover.SafeRetargetCreate(ctx, moveID, from, name, payload)
+ 		}
++		var held interface{ UnsafeReaderRename() bool }
++		if errors.As(err, &held) && held.UnsafeReaderRename() && completedReaderName(from, name) && item.c.CanDeferReplace(from) {
++			return item.publishSeparateFinal(ctx, backend, from, name, payload, sum, err)
++		}
+ 	}
+ 	if err != nil {
+ 		return nil, err
+diff --git a/vfs/vfscache/separate_final.go b/vfs/vfscache/separate_final.go
+index 7140887..44a9507 100644
+--- a/vfs/vfscache/separate_final.go
++++ b/vfs/vfscache/separate_final.go
+@@ -31,9 +31,19 @@ func (preservedSource) SafetyIssue() string { return "preserved-source" }
+ // Only the reader's explicit completion of a temporary file with the same stem
+ // can publish to a second name. Metadata rewrites keep the same-name policy.
+ func completedReaderName(from, to string) bool {
+-	ext := path.Ext(to)
+-	return path.Ext(from) == ".tmp" && ext != "" && ext != ".tmp" &&
+-		strings.TrimSuffix(from, ".tmp") == strings.TrimSuffix(to, ext)
++	if path.Dir(from) != path.Dir(to) {
++		return false
++	}
++	src, dst := path.Base(from), path.Base(to)
++	ext := path.Ext(dst)
++	stem := strings.TrimSuffix(dst, ext)
++	if stem == "" || ext == "" {
++		return false
++	}
++	if ext == ".cbz" && src == dst+"_tmp" {
++		return true
++	}
++	return ext != ".tmp" && src == stem+".tmp"
+ }
+ 
+ func matchesOriginal(ctx context.Context, obj fs.Object, info Info) bool {
+@@ -49,7 +59,7 @@ func matchesOriginal(ctx context.Context, obj fs.Object, info Info) bool {
+ // Keep each prior ID untouched when its metadata guard is unavailable. Use a
+ // separately reserved ID and the sealed local payload for the final filename.
+ // The receipt remains dirty until the previous source leaves its old path.
+-func (item *Item) publishSeparateFinal(ctx context.Context, backend safeBackend, from, to string, payload fs.Object, sum string) (fs.Object, error) {
++func (item *Item) publishSeparateFinal(ctx context.Context, backend safeBackend, from, to string, payload fs.Object, sum string, freshGuard error) (fs.Object, error) {
+ 	b, ok := backend.(separateFinalBackend)
+ 	item.mu.Lock()
+ 	info := item.info
+@@ -62,10 +72,18 @@ func (item *Item) publishSeparateFinal(ctx context.Context, backend safeBackend,
+ 		// Media already committed at the old name. Preserve that exact completed
+ 		// object if Drive cannot safely perform the requested metadata rename.
+ 		tracked.BaseID, tracked.BaseRevision, tracked.Fingerprint = info.MoveID, info.MoveRevision, info.MoveFingerprint
++	} else if freshGuard != nil {
++		// A lost CREATE acknowledgement gives us our reserved ID and the exact
++		// submitted bytes, but no response revision. Only version 1 can
++		// establish a pristine source generation. Later revisions stay visible.
++		if info.CommitID == "" || info.Submitted == nil || info.Submitted.Size != payload.Size() || !strings.EqualFold(info.Submitted.MD5, sum) {
++			return nil, freshGuard
++		}
++		tracked.BaseID = info.CommitID
+ 	} else if !info.BackupReplace || info.CommitID == "" || info.CommitID == info.BaseID {
+ 		return nil, errSavedConflict
+ 	}
+-	if tracked.BaseID == "" || tracked.BaseRevision <= 0 || tracked.Fingerprint == "" {
++	if tracked.BaseID == "" || (freshGuard == nil && (tracked.BaseRevision <= 0 || tracked.Fingerprint == "")) {
+ 		return nil, errSavedConflict
+ 	}
+ 	source, err := b.ReaderRenameSource(ctx, tracked.BaseID, from)
+@@ -73,6 +91,12 @@ func (item *Item) publishSeparateFinal(ctx context.Context, backend safeBackend,
+ 	if err != nil && !gone {
+ 		return nil, err
+ 	}
++	if freshGuard != nil {
++		if gone || readerBaseRevision(source) != 1 || !matchingPayload(ctx, source, payload.Size(), sum) {
++			return nil, freshGuard
++		}
++		tracked.BaseRevision, tracked.Fingerprint = 1, fs.Fingerprint(ctx, source, false)
++	}
+ 	if gone && !info.PreserveSource {
+ 		return nil, errSavedConflict
+ 	}
+@@ -103,10 +127,14 @@ func (item *Item) publishSeparateFinal(ctx context.Context, backend safeBackend,
+ 		}
+ 		item.mu.Lock()
+ 		prior := item.info.Issue
++		if freshGuard != nil {
++			item.info.MoveID, item.info.MoveRevision, item.info.MoveFingerprint = tracked.BaseID, tracked.BaseRevision, tracked.Fingerprint
++		}
+ 		item.info.PreserveSource, item.info.Issue, item.info.FinalID = true, "", finalID
+ 		err = item._save()
+ 		if err != nil {
+ 			item.info.PreserveSource, item.info.Issue, item.info.FinalID = info.PreserveSource, prior, info.FinalID
++			item.info.MoveID, item.info.MoveRevision, item.info.MoveFingerprint = info.MoveID, info.MoveRevision, info.MoveFingerprint
+ 		}
+ 		item.mu.Unlock()
+ 		if err != nil {
+diff --git a/vfs/vfscache/separate_final_test.go b/vfs/vfscache/separate_final_test.go
+index 96f7b10..b3726c3 100644
+--- a/vfs/vfscache/separate_final_test.go
++++ b/vfs/vfscache/separate_final_test.go
+@@ -87,6 +87,18 @@ func (f *preservedPageFixture) CreateReaderFinal(ctx context.Context, id, to str
+ 	return o, err
+ }
+ 
++// Construct the cache with its final backend. Even a disabled cleaner logs
++// the backend asynchronously when the cache starts.
++func readerFixtureCache(t *testing.T, template *Cache, remote fs.Fs) *Cache {
++	t.Helper()
++	ctx, cancel := context.WithCancel(context.Background())
++	t.Cleanup(cancel)
++	cache, err := New(ctx, remote, template.opt, addVirtual)
++	require.NoError(t, err)
++	cache.writeback.SetPaused(true)
++	return cache
++}
++
+ func TestPreserveOriginalWhenPublishingCompletedPage(t *testing.T) {
+ 	const from, to = "gallery/001.tmp", "gallery/001.png"
+ 	for _, mode := range []string{"delayed", "proven media only", "staged before rename", "lost response", "changed source", "source edited during create", "occupied final"} {
+@@ -95,12 +107,11 @@ func TestPreserveOriginalWhenPublishingCompletedPage(t *testing.T) {
+ 			r, c := newSafetyCache(t)
+ 			c.opt.SafeWriteback = true
+ 			c.opt.WriteBack = 1 << 50
+-			c.writeback.SetPaused(true)
+-			c.SetReaderBackupFolders(`["gallery"]`)
+ 			f := &preservedPageFixture{resumedPageFixture: &resumedPageFixture{&generationFixture{&emptyCommitFixture{replayBackend: &replayBackend{Fs: c.fremote, ids: map[string]string{"base": from}}}}}, revision: 1, loseMove: mode == "lost response"}
+ 			f.editOnFinal = mode == "source edited during create"
+ 			f.goodMedia = mode == "proven media only"
+-			c.fremote = f
++			c = readerFixtureCache(t, c, f)
++			c.SetReaderBackupFolders(`["gallery"]`)
+ 			r.WriteObject(ctx, from, "first", time.Now())
+ 			old, err := f.NewObject(ctx, from)
+ 			require.NoError(t, err)
+@@ -214,3 +225,108 @@ func TestPreserveOriginalWhenPublishingCompletedPage(t *testing.T) {
+ 		})
+ 	}
+ }
++
++type lostFreshPageFixture struct{ *preservedPageFixture }
++
++func (guardMissing) SafetyIssue() string { return "metadata-guard-unavailable" }
++func (f *lostFreshPageFixture) SafeRetargetCreate(context.Context, string, string, string, fs.Object) (fs.Object, error) {
++	return nil, guardMissing{}
++}
++
++func TestFreshPageLostCreateAcknowledgementWithoutRenameGuard(t *testing.T) {
++	const body = "sealed file bytes"
++	for _, mode := range []string{"lost acknowledgement", "lost final acknowledgement", "archive lost final acknowledgement", "source revision changed", "unknown source revision", "occupied final", "unselected"} {
++		t.Run(mode, func(t *testing.T) {
++			from, to := "gallery/001.tmp", "gallery/001.png"
++			if mode == "archive lost final acknowledgement" {
++				from, to = "gallery/Chapter.cbz_tmp", "gallery/Chapter.cbz"
++			}
++			ctx := context.Background()
++			r, c := newSafetyCache(t)
++			c.opt.SafeWriteback = true
++			c.opt.WriteBack = 1 << 50
++			f := &lostFreshPageFixture{&preservedPageFixture{resumedPageFixture: &resumedPageFixture{&generationFixture{&emptyCommitFixture{replayBackend: &replayBackend{Fs: c.fremote, ids: map[string]string{}, loseAck: true}}}}, revision: 1}}
++			c = readerFixtureCache(t, c, f)
++			if mode != "unselected" {
++				c.SetReaderBackupFolders(`["gallery"]`)
++			}
++			item := c.Item(from)
++			itemWrite(t, item, body)
++			require.NoError(t, item.Close(nil))
++			require.ErrorIs(t, item.store(ctx, nil), io.ErrUnexpectedEOF)
++			require.Equal(t, "reserved-1", item.info.CommitID)
++			require.NotNil(t, item.info.Submitted)
++			checkObject(t, r, from, body)
++			renamed, err := c.TryRenamePending(from, to, nil)
++			require.NoError(t, err)
++			require.True(t, renamed)
++			require.False(t, item.info.FinishSource)
++			switch mode {
++			case "source revision changed", "unknown source revision":
++				f.revision++
++				if mode == "unknown source revision" {
++					f.revision = 0
++				}
++				changed, err := f.NewObject(ctx, from)
++				require.NoError(t, err)
++				require.False(t, c.HiddenRenameSource(changed))
++			case "occupied final":
++				r.WriteObject(ctx, to, "independent", time.Now())
++				f.ids["foreign"] = to
++			case "lost final acknowledgement", "archive lost final acknowledgement":
++				f.loseMove = true
++			}
++			err = item.store(ctx, nil)
++			switch mode {
++			case "unselected", "source revision changed", "unknown source revision":
++				require.Error(t, err)
++				require.Equal(t, "metadata-guard-unavailable", item.info.Issue)
++				_, err = f.NewObject(ctx, to)
++				require.ErrorIs(t, err, fs.ErrorObjectNotFound)
++			case "occupied final":
++				require.Error(t, err)
++				checkObject(t, r, to, "independent")
++			default:
++				if mode == "lost final acknowledgement" || mode == "archive lost final acknowledgement" {
++					require.ErrorIs(t, err, io.ErrUnexpectedEOF)
++				} else {
++					require.ErrorAs(t, err, &preservedSource{})
++				}
++				checkObject(t, r, to, body)
++				checkObject(t, r, from, body)
++				require.Equal(t, map[string]string{"reserved-1": from, "reserved-2": to}, f.ids)
++				restarted := newItem(c, to)
++				require.NoError(t, restarted.recoveryErr)
++				require.ErrorAs(t, restarted.store(ctx, nil), &preservedSource{})
++				require.Equal(t, 2, f.starts)
++				require.Equal(t, 2, f.reservations)
++				f.revision++
++				changed, err := f.NewObject(ctx, from)
++				require.NoError(t, err)
++				require.False(t, c.HiddenRenameSource(changed))
++				require.ErrorAs(t, restarted.store(ctx, nil), &changedReaderSource{})
++			}
++			checkObject(t, r, from, body)
++		})
++	}
++}
++
++func TestExactReaderCompletionNames(t *testing.T) {
++	for _, tc := range []struct {
++		from, to string
++		valid    bool
++	}{
++		{"gallery/001.tmp", "gallery/001.webp", true},
++		{"gallery/My.Chapter.cbz_tmp", "gallery/My.Chapter.cbz", true},
++		{"gallery/Chapter.cbz_tmp", "gallery/Other.cbz", false},
++		{"gallery/Chapter.cbz_tmp", "elsewhere/Chapter.cbz", false},
++		{"gallery/Chapter.cbz_tmp", "gallery/Chapter.zip", false},
++		{"gallery/Chapter.tmp_cbz", "gallery/Chapter.cbz", false},
++		{"gallery/Chapter.zip_tmp", "gallery/Chapter.zip", false},
++		{"gallery/.tmp", "gallery/.png", false},
++		{"gallery/.cbz_tmp", "gallery/.cbz", false},
++		{"gallery/.ehviewer", "gallery/.ehviewer", false},
++	} {
++		require.Equal(t, tc.valid, completedReaderName(tc.from, tc.to), "%s -> %s", tc.from, tc.to)
++	}
++}

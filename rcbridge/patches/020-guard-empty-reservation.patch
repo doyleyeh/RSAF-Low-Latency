@@ -1,0 +1,409 @@
+diff --git a/backend/drive/drive.go b/backend/drive/drive.go
+--- a/backend/drive/drive.go
++++ b/backend/drive/drive.go
+@@ -854,7 +854,7 @@
+ // Fs represents a remote drive server
+ type Fs struct {
+ 	readerGuardMu      sync.Mutex
+-	readerGuards       [2]guardOutcome
++	readerGuards       [guardShapeCount]guardOutcome
+ 	mediaProofMu       sync.Mutex
+ 	mediaProofChecked  bool
+ 	mediaProofVerified bool
+diff --git a/backend/drive/reader_metadata_guard.go b/backend/drive/reader_metadata_guard.go
+--- a/backend/drive/reader_metadata_guard.go
++++ b/backend/drive/reader_metadata_guard.go
+@@ -18,6 +18,8 @@
+ const (
+ 	guardName readerGuardShape = iota
+ 	guardParents
++	guardReservationPark
++	guardShapeCount
+ )
+ 
+ type guardOutcome int
+@@ -75,6 +77,8 @@
+ 	kind := "rename"
+ 	if shape == guardParents {
+ 		kind = "move"
++	} else if shape == guardReservationPark {
++		kind = "empty-park"
+ 	}
+ 	prefix := ".rsaf-condition-" + kind + "-"
+ 	cert := func(id string) string {
+@@ -164,6 +168,9 @@
+ 	}
+ 	update := func(name, etag string) (*driveapi.File, error) {
+ 		change := &driveapi.File{Name: leaf + name}
++		if shape == guardReservationPark {
++			change.AppProperties = map[string]string{promotionProperty: id}
++		}
+ 		call := f.svc.Files.Update(id, change).Fields(reservationFields).SupportsAllDrives(true).Context(ctx)
+ 		if shape == guardParents {
+ 			change.ModifiedTime = next.ModifiedTime
+diff --git a/backend/drive/safe_reservation.go b/backend/drive/safe_reservation.go
+--- a/backend/drive/safe_reservation.go
++++ b/backend/drive/safe_reservation.go
+@@ -65,7 +65,14 @@
+ 	if err != nil || len(ids) != 0 {
+ 		return err
+ 	}
+-	_, err = f.reservationMetadata(ctx, parked.Id, &driveapi.File{Name: f.opt.Enc.FromStandardName(path.Base(name))}, strongValidator(parked))
++	tag := strongValidator(parked)
++	if tag == "" {
++		return nil
++	}
++	_, err = f.reservationMetadata(ctx, parked.Id, &driveapi.File{Name: f.opt.Enc.FromStandardName(path.Base(name))}, tag)
++	if staleBackupWrite(err) {
++		return nil
++	}
+ 	return err
+ }
+ 
+@@ -121,26 +128,10 @@
+ 	return call.Do()
+ }
+ 
+-// An empty PATCH tests precondition enforcement without changing user-visible contents or location.
+-func (f *Fs) metadataRejectsStale(ctx context.Context, v *driveapi.File) (bool, error) {
+-	if strongValidator(v) == "" {
+-		return false, nil
+-	}
+-	_, err := f.reservationMetadata(ctx, v.Id, &driveapi.File{}, `"rsaf-deliberately-stale-validator"`)
+-	if err == nil {
+-		return false, nil
+-	}
+-	var ge *googleapi.Error
+-	if errors.As(err, &ge) && ge.Code == http.StatusPreconditionFailed {
+-		return true, nil
+-	}
+-	return false, err
+-}
+-
+-// Retire only the reservation from this transaction. A proven conditional metadata
+-// request may trash it. Otherwise park it visibly and preserve every revision. Restore
+-// an edit racing that move, including after a lost response or process restart.
+-func (f *Fs) retireReservation(ctx context.Context, base, id, name, fingerprint string, stage *driveapi.File) (bool, error) {
++// Retire only an unchanged empty object from this transaction. The preceding
++// capability checks cover both the parked rename with its marker and the
++// later name-only promotion. Never rename or trash on a best-effort endpoint.
++func (f *Fs) retireReservation(ctx context.Context, base, id, name, fingerprint string) (bool, error) {
+ 	old, err := f.reservationInfo(ctx, base)
+ 	if errors.Is(err, fs.ErrorObjectNotFound) {
+ 		return false, nil
+@@ -175,46 +166,20 @@
+ 	if fs.Fingerprint(ctx, o, false) != fingerprint {
+ 		return false, nil
+ 	}
+-	guarded, err := f.metadataRejectsStale(ctx, stage)
+-	if err != nil {
+-		return false, err
+-	}
+-	update := &driveapi.File{AppProperties: map[string]string{promotionProperty: id}}
+-	if guarded {
+-		update.Trashed = true
+-	} else {
+-		update.Name = f.opt.Enc.FromStandardName(path.Base(parked))
+-	}
+-	// Recheck the original after the probe. A user may have filled or moved it in the meantime.
+-	old, err = f.reservationInfo(ctx, base)
+-	if err != nil {
+-		return false, err
+-	}
+-	if !emptyReservation(old, base) || f.requireCommitLocation(ctx, name, base, old) != nil {
+-		return false, nil
+-	}
+-	o, err = f.newObjectWithInfo(ctx, name, old)
+-	if err != nil {
+-		return false, err
+-	}
+-	if fs.Fingerprint(ctx, o, false) != fingerprint {
+-		return false, nil
+-	}
+-	if guarded && strongValidator(old) == "" {
+-		return false, errors.New("lost Drive metadata precondition")
+-	}
+-	retired, err := f.reservationMetadata(ctx, base, update, strongValidator(old))
++	tag := strongValidator(old)
++	if tag == "" {
++		return false, nil
++	}
++	update := &driveapi.File{Name: f.opt.Enc.FromStandardName(path.Base(parked)), AppProperties: map[string]string{promotionProperty: id}}
++	retired, err := f.reservationMetadata(ctx, base, update, tag)
++	if staleBackupWrite(err) {
++		return false, nil
++	}
+ 	if err != nil {
+ 		return false, err
+ 	}
+ 	if retired.AppProperties[promotionProperty] != id {
+ 		return false, errors.New("uncertain reservation retirement")
+-	}
+-	if guarded {
+-		if !retired.Trashed || !emptyReservation(retired, base) {
+-			return false, errors.New("conditional reservation retirement changed")
+-		}
+-		return true, nil
+ 	}
+ 	if err = f.requireCommitLocation(ctx, parked, base, retired); err != nil {
+ 		return false, err
+@@ -250,6 +215,9 @@
+ 	}
+ 	// A promotion whose response was lost may already be complete.
+ 	if f.requireCommitLocation(ctx, name, id, saved) == nil {
++		if err := f.SafeCheckName(ctx, id, name); err != nil {
++			return nil, false, err
++		}
+ 		o, err := f.newObjectWithInfo(ctx, name, saved)
+ 		return o, false, err
+ 	}
+@@ -263,7 +231,20 @@
+ 	if err != nil {
+ 		return nil, false, err
+ 	}
+-	retired, err := f.retireReservation(ctx, base, id, name, fingerprint, saved)
++	stageTag := strongValidator(saved)
++	if stageTag == "" {
++		return staged, true, nil
++	}
++	for _, shape := range []readerGuardShape{guardName, guardReservationPark} {
++		guarded, err := f.readerMetadataGuard(ctx, shape, true)
++		if err != nil {
++			return nil, false, err
++		}
++		if !guarded {
++			return staged, true, nil
++		}
++	}
++	retired, err := f.retireReservation(ctx, base, id, name, fingerprint)
+ 	if err != nil {
+ 		return nil, false, err
+ 	}
+@@ -277,8 +258,7 @@
+ 	if current != nil {
+ 		return staged, true, nil
+ 	}
+-	// Some servers that ignore the probe bump the stage revision. Read its current
+-	// validator and verify its original location and checksum before promotion.
++	// Recheck the staged identity and strong validator immediately before its guarded rename.
+ 	saved, err = f.reservationInfo(ctx, id)
+ 	if err != nil {
+ 		return nil, false, err
+@@ -289,7 +269,11 @@
+ 	if !matches(saved) {
+ 		return nil, false, errors.New("staged data changed")
+ 	}
+-	promoted, err := f.reservationMetadata(ctx, id, &driveapi.File{Name: f.opt.Enc.FromStandardName(path.Base(name))}, strongValidator(saved))
++	tag := strongValidator(saved)
++	if tag != stageTag {
++		return nil, false, errors.New("staged Drive revision changed before promotion")
++	}
++	promoted, err := f.reservationMetadata(ctx, id, &driveapi.File{Name: f.opt.Enc.FromStandardName(path.Base(name))}, tag)
+ 	if err != nil {
+ 		return nil, false, err
+ 	}
+@@ -299,6 +283,9 @@
+ 	if !matches(promoted) {
+ 		return nil, false, errors.New("promoted data changed")
+ 	}
++	if err := f.SafeCheckName(ctx, id, name); err != nil {
++		return nil, false, err
++	}
+ 	o, err := f.newObjectWithInfo(ctx, name, promoted)
+ 	return o, false, err
+ }
+diff --git a/backend/drive/reader_backup_test.go b/backend/drive/reader_backup_test.go
+--- a/backend/drive/reader_backup_test.go
++++ b/backend/drive/reader_backup_test.go
+@@ -19,7 +19,7 @@
+ )
+ 
+ func TestGuardedReaderBackup(t *testing.T) {
+-	for _, tc := range []string{"replace", "same bytes newer revision", "ignored guard", "ignored parent move guard", "missing validator", "foreign recovery folder",
++	for _, tc := range []string{"replace", "same bytes newer revision", "ignored guard", "ignored parent move guard", "ignored reservation park only", "missing validator", "foreign recovery folder",
+ 		"edit during park", "occupant after park", "lose park response", "lose promote response", "interrupted start", "interrupted verified", "interrupted then ignores stale", "all attempts interrupted"} {
+ 		t.Run(tc, func(t *testing.T) {
+ 			const name = "Gallery/.ehviewer"
+@@ -108,7 +108,7 @@
+ 						row.Version++
+ 						row.Md5Checksum = fmt.Sprintf("%x", md5.Sum([]byte("v3")))
+ 					}
+-					ignores := tc == "interrupted then ignores stale" || tc == "ignored guard" || (tc == "ignored parent move guard" && r.URL.Query().Get("addParents") != "")
++					ignores := (tc == "ignored reservation park only" && change.Name != "" && change.AppProperties[promotionProperty] != "") || tc == "interrupted then ignores stale" || tc == "ignored guard" || (tc == "ignored parent move guard" && r.URL.Query().Get("addParents") != "")
+ 					if cond := r.Header.Get("If-Match"); !ignores && cond != "" && cond != tag() {
+ 						http.Error(w, "stale", 412)
+ 						return
+@@ -148,7 +148,7 @@
+ 				before := len(rows)
+ 				want := tc == "interrupted start" || tc == "interrupted verified"
+ 				for round := 0; round < 2; round++ {
+-					f.readerGuards = [2]guardOutcome{}
++					f.readerGuards = [guardShapeCount]guardOutcome{}
+ 					ok, err := f.readerMetadataGuard(ctx, guardName, true)
+ 					require.NoError(t, err)
+ 					require.Equal(t, want, ok)
+@@ -161,6 +161,20 @@
+ 				require.Equal(t, int64(1), rows["old-control"].Version)
+ 				return
+ 			}
++			if tc == "ignored reservation park only" {
++				renamed, err := f.readerMetadataGuard(ctx, guardName, true)
++				require.NoError(t, err)
++				require.True(t, renamed)
++				parked, err := f.readerMetadataGuard(ctx, guardReservationPark, true)
++				require.NoError(t, err)
++				require.False(t, parked)
++				return
++			}
++			if tc == "replace" || tc == "ignored guard" {
++				guarded, err := f.readerMetadataGuard(ctx, guardReservationPark, true)
++				require.NoError(t, err)
++				require.Equal(t, tc == "replace", guarded)
++			}
+ 			if tc == "replace" || tc == "ignored guard" || tc == "ignored parent move guard" {
+ 				ok, err := f.readerMetadataGuard(ctx, guardName, true)
+ 				require.NoError(t, err)
+@@ -168,7 +182,7 @@
+ 				// A fresh mount can authenticate the fixed synthetic capability
+ 				// receipt without generating another control in Drive.
+ 				count := len(rows)
+-				f.readerGuards = [2]guardOutcome{}
++				f.readerGuards = [guardShapeCount]guardOutcome{}
+ 				ok, err = f.readerMetadataGuard(ctx, guardName, true)
+ 				require.NoError(t, err)
+ 				require.Equal(t, tc != "ignored guard", ok)
+diff --git a/backend/drive/safe_reservation_test.go b/backend/drive/safe_reservation_test.go
+--- a/backend/drive/safe_reservation_test.go
++++ b/backend/drive/safe_reservation_test.go
+@@ -24,11 +24,14 @@
+ 		name                     string
+ 		guarded, racing, loseAck bool
+ 		occupied, lostPark       bool
++		foreignKey               string
++		parkUnsupported          bool
+ 	}{
+-		{name: "conditional metadata", guarded: true}, {name: "metadata without conditions"},
+-		{name: "concurrent edit during rename", racing: true}, {name: "lost promotion response", guarded: true, loseAck: true},
+-		{name: "third file claims the canonical name", racing: true, occupied: true},
+-		{name: "third file claims the name after a lost park response", racing: true, occupied: true, lostPark: true},
++		{name: "foreign rename of published empty", foreignKey: "empty-id"}, {name: "foreign rename of candidate", foreignKey: "staging-id"},
++		{name: "only plain rename guarded", guarded: true, parkUnsupported: true}, {name: "conditional metadata", guarded: true}, {name: "metadata without conditions"},
++		{name: "concurrent edit during rename", guarded: true, racing: true}, {name: "lost promotion response", guarded: true, loseAck: true},
++		{name: "third file claims the canonical name", guarded: true, occupied: true},
++		{name: "third file claims the name after a lost park response", guarded: true, occupied: true, lostPark: true},
+ 	} {
+ 		t.Run(tc.name, func(t *testing.T) {
+ 			const base = "empty-id"
+@@ -44,6 +47,7 @@
+ 			rev := map[string]int{base: 1, id: 1}
+ 			lost := false
+ 			raced := false
++			publicMutations := 0
+ 			f := newPermissionTestFs(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 				w.Header().Set("Content-Type", "application/json")
+ 				key := path.Base(r.URL.Path)
+@@ -69,6 +73,14 @@
+ 						http.Error(w, "bad metadata", 400)
+ 						return
+ 					}
++					if change.Name != "" || change.Trashed {
++						publicMutations++
++					}
++					if tc.foreignKey == key && (change.Name != "" || change.Trashed) && !raced {
++						v.Name = "independent-name"
++						rev[key]++
++						raced = true
++					}
+ 					if tc.racing && !raced && key == base && change.Name != "" {
+ 						raced = true
+ 						v.Size = 5
+@@ -103,6 +115,13 @@
+ 				w.Header().Set("ETag", etag())
+ 				_ = json.NewEncoder(w).Encode(v)
+ 			}))
++			f.readerGuards[guardName], f.readerGuards[guardReservationPark] = guardAbsent, guardAbsent
++			if tc.guarded {
++				f.readerGuards[guardName], f.readerGuards[guardReservationPark] = guardProven, guardProven
++			}
++			if tc.parkUnsupported {
++				f.readerGuards[guardReservationPark] = guardAbsent
++			}
+ 			f.dirResourceKeys = new(sync.Map)
+ 			f.rootFolderID = "books"
+ 			f.dirCache = dircache.New("", "books", f)
+@@ -122,9 +141,28 @@
+ 				result, conflict, err = f.SafePromote(ctx, base, id, name, stage, fingerprint, payload)
+ 			}
+ 			require.NoError(t, err)
+-			require.Equal(t, tc.racing, conflict)
++			if tc.foreignKey != "" {
++				require.Zero(t, publicMutations)
++				// An implementation that sends no namespace PATCH leaves the
++				// independent writer free to take its chosen name after the operation.
++				if !raced {
++					files[tc.foreignKey].Name = "independent-name"
++				}
++				require.Equal(t, "independent-name", files[tc.foreignKey].Name)
++				require.False(t, files[tc.foreignKey].Trashed)
++				require.True(t, conflict)
++				return
++			}
++			if !tc.guarded || tc.parkUnsupported {
++				require.True(t, conflict)
++				require.Equal(t, name, files[base].Name)
++				require.False(t, files[base].Trashed)
++				require.Equal(t, stage, files[id].Name)
++				return
++			}
++			require.Equal(t, tc.racing || tc.occupied, conflict)
+ 			require.EqualValues(t, len(body), result.Size())
+-			if tc.racing {
++			if tc.racing || tc.occupied {
+ 				wantName := name
+ 				if tc.occupied {
+ 					wantName = ".rsaf-empty-" + base
+@@ -132,26 +170,28 @@
+ 					require.Equal(t, fmt.Sprintf("%x", md5.Sum([]byte("third writer"))), files["third-id"].Md5Checksum)
+ 				}
+ 				require.Equal(t, wantName, files[base].Name)
+-				require.EqualValues(t, 5, files[base].Size)
+-				require.Equal(t, fmt.Sprintf("%x", md5.Sum([]byte("other"))), files[base].Md5Checksum)
++				if tc.racing {
++					require.EqualValues(t, 5, files[base].Size)
++					require.Equal(t, fmt.Sprintf("%x", md5.Sum([]byte("other"))), files[base].Md5Checksum)
++				} else {
++					require.True(t, emptyReservation(files[base], base))
++				}
+ 				require.Equal(t, stage, files[id].Name)
+ 			} else {
+ 				require.Equal(t, name, files[id].Name)
+ 				require.NoError(t, f.SafeCheckName(ctx, id, name))
+-				require.Equal(t, tc.guarded, files[base].Trashed)
+-				if !tc.guarded {
+-					require.Equal(t, ".rsaf-empty-"+base, files[base].Name)
+-					// A fresh Drive listing must keep the raw object available, while
+-					// SAF can exclude it without fetching metadata for each page.
+-					entries, err := f.List(ctx, "")
+-					require.NoError(t, err)
+-					require.Len(t, entries, 2)
+-					for _, e := range entries {
+-						o := e.(*Object)
+-						require.Equal(t, o.ID() == base, o.IsParkedReservation(path.Base(o.Remote())))
+-					}
+-					require.Contains(t, string(f.getFileFields(ctx)), "appProperties")
+-				}
++				require.False(t, files[base].Trashed)
++				require.Equal(t, ".rsaf-empty-"+base, files[base].Name)
++				// A fresh Drive listing must keep the raw object available, while
++				// SAF can exclude it without fetching metadata for each page.
++				entries, err := f.List(ctx, "")
++				require.NoError(t, err)
++				require.Len(t, entries, 2)
++				for _, e := range entries {
++					o := e.(*Object)
++					require.Equal(t, o.ID() == base, o.IsParkedReservation(path.Base(o.Remote())))
++				}
++				require.Contains(t, string(f.getFileFields(ctx)), "appProperties")
+ 			}
+ 		})
+ 	}
