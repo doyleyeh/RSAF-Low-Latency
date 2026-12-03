@@ -58,6 +58,7 @@ func (f *countedMediaFs) NewObject(ctx context.Context, name string) (fs.Object,
 
 func TestStockDrivePrefetchReusesMediaAndOverwritesNormally(t *testing.T) {
 	storageTestConfig(t)
+	paused.Store(false)
 	const section, remote, page = "Reader", "Reader:", "002.webp"
 	backendDir := t.TempDir()
 	source := filepath.Join(backendDir, page)
@@ -68,6 +69,7 @@ func TestStockDrivePrefetchReusesMediaAndOverwritesNormally(t *testing.T) {
 	cache.Put(remote, f)
 	store := config.Data()
 	store.SetValue(section, "type", "drive")
+	store.SetValue(section, rsafVfsPrefix+"vfs_handle_caching", "0s")
 	store.SetValue(section, "rsaf:performance_disabled", "true")
 	store.SetValue(section, "rsaf:prefetch_with_stock_writes", "true")
 	// A dirty item in the previous managed cache must never be replayed by a stock writer.
@@ -113,6 +115,7 @@ func TestStockDrivePrefetchReusesMediaAndOverwritesNormally(t *testing.T) {
 
 func TestStockDrivePrefetchRespectsOptionsAndActiveHandles(t *testing.T) {
 	storageTestConfig(t)
+	paused.Store(false)
 	const section, remote = "Reader", "Reader:"
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "page"), []byte("abc"), 0600))
@@ -121,6 +124,7 @@ func TestStockDrivePrefetchRespectsOptionsAndActiveHandles(t *testing.T) {
 	cache.Put(remote, f)
 	store := config.Data()
 	store.SetValue(section, "type", "drive")
+	store.SetValue(section, rsafVfsPrefix+"vfs_handle_caching", "0s")
 	store.SetValue(section, "rsaf:performance_disabled", "true")
 	store.SetValue(section, rsafVfsPrefix+"vfs_cache_mode", "full")
 	before, err := getVfs(remote)
@@ -260,5 +264,47 @@ func TestInactiveSweepStopsWhenReserveIsMet(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(root, tree, "cold", "newer")); err != nil {
 			t.Fatalf("newer %s should remain after reserve is met: %v", tree, err)
 		}
+	}
+}
+
+func TestColdEmptyCleanCacheEntryDoesNotBlockModeChange(t *testing.T) {
+	root := recoverySandbox(t)
+	const rel = "Reader/033.tmp"
+	recoveryPair(t, root, rel, "", vfscache.Info{Size: 0})
+	recoveryPair(t, root, "Reader/032.webp", "keep", vfscache.Info{Size: 4, Fingerprint: "verified", Rs: ranges.Ranges{{Pos: 0, Size: 4}}})
+	require.False(t, RbPerformanceBusy(), "an empty verified-clean journal has no write to protect")
+	require.JSONEq(t, "[]", RbRecoveryList())
+	sweepWithDiskUsage(false, func(string) (diskusage.Info, error) { return diskusage.Info{Available: 1 << 40}, nil })
+	require.NoFileExists(t, filepath.Join(root, "vfs", rel))
+	require.NoFileExists(t, filepath.Join(root, "vfsMeta", rel))
+	require.FileExists(t, filepath.Join(root, "vfs", "Reader", "032.webp"))
+	require.False(t, busyRemote("Reader:"))
+}
+
+func TestOtherEmptyCacheEntriesStayProtected(t *testing.T) {
+	root := recoverySandbox(t)
+	for _, tc := range []struct {
+		name string
+		info vfscache.Info
+		data string
+	}{
+		{"dirty", vfscache.Info{Dirty: true}, ""},
+		{"old-commit", vfscache.Info{CommitID: "reserved"}, ""},
+		{"source", vfscache.Info{RenameFrom: "elsewhere"}, ""},
+		{"size-mismatch", vfscache.Info{Size: 1}, ""},
+		{"nonempty", vfscache.Info{Size: 1}, "x"},
+	} {
+		recoveryPair(t, root, "Reader/"+tc.name, tc.data, tc.info)
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(root, "vfs", "Reader", "orphan"), nil, 0600))
+	recoveryPair(t, root, "Reader/unknown", "", vfscache.Info{})
+	require.NoError(t, os.WriteFile(filepath.Join(root, "vfsMeta", "Reader", "unknown"),
+		[]byte(`{"Size":0,"Dirty":false,"Rs":null,"Fingerprint":"","FutureIntent":"retained"}`), 0600))
+	require.True(t, RbPerformanceBusy())
+	require.Len(t, recoveryPayloads(), 7)
+	var fault RbError
+	require.True(t, RbPerformanceAction("clearSafe", &fault))
+	for _, name := range []string{"dirty", "old-commit", "source", "size-mismatch", "nonempty", "orphan", "unknown"} {
+		require.FileExists(t, filepath.Join(root, "vfs", "Reader", name))
 	}
 }

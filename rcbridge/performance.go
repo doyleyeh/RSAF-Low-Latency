@@ -295,7 +295,29 @@ type persistedEntry struct {
 	data, meta        bool
 	valid             bool
 	protected         bool
+	cleanEmpty        bool
 	bytes             int64
+}
+
+// A zero-byte cache read may close without recording a fingerprint. Recognize
+// only the plain rclone cache metadata: unknown fields may describe a pending
+// operation from a newer version and must retain their original protection.
+func (e *persistedEntry) isCleanEmpty(raw []byte) bool {
+	if !e.data || e.bytes != 0 || e.protected || e.info.Size != 0 || e.info.Dirty || e.info.Fingerprint != "" || len(e.info.Rs) != 0 {
+		return false
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || len(fields["Rs"]) == 0 || string(fields["Fingerprint"]) != `""` {
+		return false
+	}
+	for key := range fields {
+		switch key {
+		case "Dirty", "Size", "Rs", "Fingerprint", "ATime", "ModTime":
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // Compare live cache roots regardless of the Android data-directory symlink or Windows UNC form.
@@ -398,12 +420,13 @@ func diskEntries(root string, skip ...map[string]bool) map[string]*persistedEntr
 				entry.protected = true
 			} else {
 				entry.valid = true
+				entry.cleanEmpty = entry.isCleanEmpty(raw)
 			}
 			return nil
 		})
 	}
 	for _, e := range result {
-		e.protected = e.protected || !e.meta || !e.info.ValidRanges() || e.info.Dirty || e.info.Editing || e.info.WriterOpen || e.info.Issue != "" || (e.data && e.info.Fingerprint == "")
+		e.protected = e.protected || !e.meta || !e.info.ValidRanges() || e.info.Dirty || e.info.Editing || e.info.WriterOpen || e.info.Issue != "" || (e.data && e.info.Fingerprint == "" && !e.cleanEmpty)
 		if e.meta && !e.protected {
 			e.bytes = e.info.Rs.Size()
 		}
@@ -626,7 +649,7 @@ func sweepWithDiskUsage(clear bool, usage func(string) (diskusage.Info, error)) 
 		}
 		total += e.bytes
 		inactive = append(inactive, e)
-		if !e.protected && !mutations[""] && !mutations[e.remote] && e.data && e.meta && e.info.Fingerprint != "" {
+		if !e.protected && !mutations[""] && !mutations[e.remote] && e.data && e.meta && (e.info.Fingerprint != "" || e.cleanEmpty) {
 			candidates = append(candidates, candidate{disk: e, access: e.info.ATime})
 		}
 	}
@@ -638,8 +661,8 @@ func sweepWithDiskUsage(clear bool, usage func(string) (diskusage.Info, error)) 
 		needed = spec.MinFreeBytes - int64(du.Available)
 	}
 	for _, e := range candidates {
-		if !clear && total <= limit && needed <= 0 {
-			break
+		if !clear && total <= limit && needed <= 0 && (e.disk == nil || !e.disk.cleanEmpty) {
+			continue
 		}
 		if e.cache != nil {
 			freed := e.cache.EvictClean(e.name)
