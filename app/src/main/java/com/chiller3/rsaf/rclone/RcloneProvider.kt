@@ -660,7 +660,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             ?: throw error.toException("rbDocListDir")
 
         return MatrixCursor(getDocumentProjection(projection), entries.size().toInt()).apply {
-            val pages = if (config.type == "drive" && config.performanceDisabled != true &&
+            val pages = if (config.allowsImagePrefetch &&
                 entries.size() <= 4096 && PerformanceController.options.prefetchWindow > 0) {
                 mutableListOf<ImagePage>()
             } else null

@@ -18,6 +18,7 @@ object RcloneRpc {
     private const val CUSTOM_OPT_DYNAMIC_SHORTCUT = CUSTOM_OPT_PREFIX + "dynamic_shortcut"
     private const val CUSTOM_OPT_THUMBNAILS = CUSTOM_OPT_PREFIX + "thumbnails"
     private const val CUSTOM_OPT_PERFORMANCE_DISABLED = CUSTOM_OPT_PREFIX + "performance_disabled"
+    private const val CUSTOM_OPT_PREFETCH_WITH_STOCK_WRITES = CUSTOM_OPT_PREFIX + "prefetch_with_stock_writes"
     private const val CUSTOM_OPT_REPORT_USAGE = CUSTOM_OPT_PREFIX + "report_usage"
     private const val CUSTOM_OPT_VFS_OPTIONS_PREFIX = CUSTOM_OPT_PREFIX + "vfs:"
 
@@ -36,6 +37,7 @@ object RcloneRpc {
                 || key == CUSTOM_OPT_THUMBNAILS
                 || key == CUSTOM_OPT_REPORT_USAGE
                 || key == CUSTOM_OPT_PERFORMANCE_DISABLED
+                || key == CUSTOM_OPT_PREFETCH_WITH_STOCK_WRITES
                 || key.startsWith(CUSTOM_OPT_VFS_OPTIONS_PREFIX)
 
     /**
@@ -532,6 +534,7 @@ object RcloneRpc {
         val reportUsage: Boolean? = null,
         val performanceDisabled: Boolean? = null,
         val vfsOptions: Map<String, String>? = null,
+        val prefetchWithStockWrites: Boolean? = null,
     ) {
         constructor(config: Map<String, String>) : this(
             type = config["type"],
@@ -540,7 +543,8 @@ object RcloneRpc {
             dynamicShortcut = config[CUSTOM_OPT_DYNAMIC_SHORTCUT]?.toBooleanStrictOrNull(),
             thumbnails = config[CUSTOM_OPT_THUMBNAILS]?.toBooleanStrictOrNull(),
             reportUsage = config[CUSTOM_OPT_REPORT_USAGE]?.toBooleanStrictOrNull(),
-            performanceDisabled = config[CUSTOM_OPT_PERFORMANCE_DISABLED]?.toBooleanStrictOrNull(),
+            performanceDisabled = config[CUSTOM_OPT_PERFORMANCE_DISABLED]?.lowercase()?.toBooleanStrictOrNull(),
+            prefetchWithStockWrites = config[CUSTOM_OPT_PREFETCH_WITH_STOCK_WRITES]?.lowercase()?.toBooleanStrictOrNull(),
             vfsOptions = config
                 .asSequence()
                 .filter { it.key.startsWith(CUSTOM_OPT_VFS_OPTIONS_PREFIX) }
@@ -555,6 +559,7 @@ object RcloneRpc {
             thumbnails?.let { put(CUSTOM_OPT_THUMBNAILS, it.toString()) }
             reportUsage?.let { put(CUSTOM_OPT_REPORT_USAGE, it.toString()) }
             performanceDisabled?.let { put(CUSTOM_OPT_PERFORMANCE_DISABLED, it.toString()) }
+            prefetchWithStockWrites?.let { put(CUSTOM_OPT_PREFETCH_WITH_STOCK_WRITES, it.toString()) }
             vfsOptions?.let { it.mapKeysTo(this) { e -> CUSTOM_OPT_VFS_OPTIONS_PREFIX + e.key } }
         }
 
@@ -565,6 +570,7 @@ object RcloneRpc {
             key == CUSTOM_OPT_THUMBNAILS -> thumbnails != null
             key == CUSTOM_OPT_REPORT_USAGE -> reportUsage != null
             key == CUSTOM_OPT_PERFORMANCE_DISABLED -> performanceDisabled != null
+            key == CUSTOM_OPT_PREFETCH_WITH_STOCK_WRITES -> prefetchWithStockWrites != null
             key.startsWith(CUSTOM_OPT_VFS_OPTIONS_PREFIX) -> vfsOptions != null
             else -> false
         }
@@ -581,6 +587,11 @@ object RcloneRpc {
             get() = reportUsage ?: DEFAULT_REPORT_USAGE
         val vfsOptionsOrDefault: Map<String, String>
             get() = vfsOptions ?: emptyMap()
+        val allowsFullReadCache: Boolean
+            get() = vfsOptions?.get("vfs_cache_mode")?.equals("full", ignoreCase = true) ?: true
+        val allowsImagePrefetch: Boolean
+            get() = type == "drive" && allowsFullReadCache &&
+                    (performanceDisabled != true || prefetchWithStockWrites == true)
     }
 
     fun setRemoteConfig(remote: String, config: RemoteConfig) {

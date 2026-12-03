@@ -103,7 +103,8 @@ internal object ImagePrefetch {
                     if (!ready(version) || !Rcbridge.rbPerformanceCanPrefetch(page.doc)) break
                     val remote = RcloneProvider.splitRemote(page.doc).first.trimEnd(':')
                     val config = RcloneRpc.remoteConfigs[remote] ?: break
-                    if (config.hardBlockedOrDefault || (config.softBlockedOrDefault && AppLock.isLocked)) break
+                    if (!config.allowsImagePrefetch || config.hardBlockedOrDefault ||
+                        (config.softBlockedOrDefault && AppLock.isLocked)) break
                     if (!warm(page, version)) break
                 }
             } catch (_: Exception) {

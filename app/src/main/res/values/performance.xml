@@ -6,6 +6,9 @@
     <string name="performance_summary">Drive cache profiles, storage usage and background uploads</string>
     <string name="performance_remote_enable">Use Drive performance profile</string>
     <string name="performance_remote_summary">Apply the selected cache and transfer settings to this remote</string>
+    <string name="performance_prefetch_with_stock_writes">Prefetch images with stock uploads</string>
+    <string name="performance_prefetch_with_stock_writes_summary">Cache upcoming numbered images while using standard Drive uploads. Also turn on speculative image prefetch in Performance and cache and select a window above zero.</string>
+    <string name="performance_prefetch_requires_full_cache">For image prefetch, set vfs_cache_mode to full in Custom VFS options or remove that override.</string>
     <string name="performance_active">Active profile · %1$s</string>
     <string name="performance_storage">%1$s cached of %2$s target · %3$s free on device</string>
     <string name="performance_queue">%1$d pending (%2$s) · %3$d uploading · %4$d completed</string>

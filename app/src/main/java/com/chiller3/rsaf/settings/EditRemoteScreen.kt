@@ -163,6 +163,7 @@ fun EditRemoteScreen(
                 viewModel.setThumbnails(enabled)
             },
             onPerformanceEnabledChange = viewModel::setPerformanceEnabled,
+            onPrefetchWithStockWritesChange = viewModel::setPrefetchWithStockWrites,
             onReportUsageChange = { enabled ->
                 viewModel.setReportUsage(enabled)
             },
@@ -212,6 +213,7 @@ private fun EditRemoteContent(
     onThumbnailsChange: (Boolean) -> Unit,
     onReportUsageChange: (Boolean) -> Unit,
     onPerformanceEnabledChange: (Boolean) -> Unit,
+    onPrefetchWithStockWritesChange: (Boolean) -> Unit,
     onVfsOptionsChange: (Map<String, String>, Boolean) -> Unit,
     isVfsCacheDirty: () -> Boolean,
     contentPadding: PaddingValues = PaddingValues(),
@@ -373,6 +375,25 @@ private fun EditRemoteContent(
                         modifier = Modifier.animateItem(),
                     )
                 }
+                if (state.config.performanceDisabled == true) {
+                    item(key = "prefetch_with_stock_writes") {
+                        val checked = state.config.prefetchWithStockWrites == true
+                        SwitchPreference(
+                            checked = checked,
+                            onCheckedChange = onPrefetchWithStockWritesChange,
+                            enabled = allowExternalAccess && (state.config.allowsFullReadCache || checked),
+                            shapes = BetterSegmentedShapes.middle(),
+                            title = { Text(stringResource(R.string.performance_prefetch_with_stock_writes)) },
+                            summary = {
+                                val summary = if (state.config.allowsFullReadCache)
+                                    R.string.performance_prefetch_with_stock_writes_summary
+                                else R.string.performance_prefetch_requires_full_cache
+                                Text(stringResource(summary))
+                            },
+                            modifier = Modifier.animateItem(),
+                        )
+                    }
+                }
             }
 
             item(key = "vfs_options") {
@@ -483,6 +504,7 @@ private fun PreviewEditRemoteScreen() {
                 onThumbnailsChange = {},
                 onReportUsageChange = {},
                 onPerformanceEnabledChange = {},
+                onPrefetchWithStockWritesChange = {},
                 onVfsOptionsChange = { _, _ -> },
                 isVfsCacheDirty = { false },
                 contentPadding = params.contentPadding,

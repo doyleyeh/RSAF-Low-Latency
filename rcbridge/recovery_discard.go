@@ -40,7 +40,7 @@ var recoveryKey = sync.OnceValue(rand.Text)
 
 func recoveryLocation(rel string) string {
 	remote, name, _ := strings.Cut(encoder.OS.ToStandardPath(filepath.ToSlash(rel)), "/")
-	return strings.TrimPrefix(remote, aliasCachePrefix) + ":/" + name
+	return cacheRemoteName(remote) + ":/" + name
 }
 
 func (e *persistedEntry) interrupted() bool {
@@ -64,7 +64,7 @@ func withInterrupted(e *persistedEntry, discard bool, local func() error) error 
 	var name string
 	data := comparablePath(filepath.Join(canonicalRoot(e.root), "vfs", e.rel))
 	remote, path, _ := strings.Cut(encoder.OS.ToStandardPath(filepath.ToSlash(e.rel)), "/")
-	remote = strings.TrimPrefix(remote, aliasCachePrefix)
+	remote = cacheRemoteName(remote)
 	if path == "" || hasHandle(remote+":", path) {
 		return syscall.EBUSY
 	}

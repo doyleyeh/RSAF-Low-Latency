@@ -225,6 +225,10 @@ class EditRemoteViewModel : ViewModel() {
         setCustomOpt(RcloneRpc.RemoteConfig(performanceDisabled = !enabled), true)
     }
 
+    fun setPrefetchWithStockWrites(enabled: Boolean) {
+        setCustomOpt(RcloneRpc.RemoteConfig(prefetchWithStockWrites = enabled), clearVfsCache = true)
+    }
+
     fun setVfsOptions(options: Map<String, String>, reload: Boolean) {
         setCustomOpt(RcloneRpc.RemoteConfig(vfsOptions = options), reload)
     }

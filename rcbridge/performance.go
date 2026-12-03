@@ -38,11 +38,24 @@ type performanceSpec struct {
 	PrefetchWindow                                                                    int
 }
 
+type driveMode int
+
+const (
+	stockDrive driveMode = iota
+	managedDrive
+	prefetchStockDrive
+)
+
+type mountedPerformance struct {
+	spec performanceSpec
+	mode driveMode
+}
+
 var (
 	namespace     sync.RWMutex
 	handlesMu     sync.Mutex
 	handles       = map[string]int{}
-	applied       = map[string]performanceSpec{}
+	applied       = map[string]mountedPerformance{}
 	specMu        sync.RWMutex
 	performance   = performanceSpec{2 << 30, 72 * 3600, 512 << 20, 1 << 20, 5, 2, 60, 120, 60, 3}
 	paused        atomic.Bool
@@ -76,16 +89,28 @@ func hasHandle(remote, path string) bool {
 	return false
 }
 
-func managesDrive(remote string) bool {
+func driveModeFor(remote string) driveMode {
 	section, err := fspath.Parse(remote)
 	if err != nil {
-		return false
+		return stockDrive
 	}
 	t, _ := config.Data().GetValue(section.Name, "type")
-	opt, _ := config.Data().GetValue(section.Name, "rsaf:performance_disabled")
-	return t == "drive" && !strings.EqualFold(opt, "true")
+	if t != "drive" {
+		return stockDrive
+	}
+	disabled, _ := config.Data().GetValue(section.Name, "rsaf:performance_disabled")
+	if !strings.EqualFold(disabled, "true") {
+		return managedDrive
+	}
+	prefetch, _ := config.Data().GetValue(section.Name, "rsaf:prefetch_with_stock_writes")
+	if strings.EqualFold(prefetch, "true") {
+		return prefetchStockDrive
+	}
+	return stockDrive
 }
-func configureDriveOpts(opt *vfscommon.Options, advanced vfsOverrides, s performanceSpec) {
+func managesDrive(remote string) bool { return driveModeFor(remote) == managedDrive }
+
+func configureReadCache(opt *vfscommon.Options, advanced vfsOverrides, s performanceSpec) {
 	if _, over := advanced["vfs_cache_mode"]; !over {
 		opt.CacheMode = vfscommon.CacheModeFull
 	}
@@ -101,14 +126,18 @@ func configureDriveOpts(opt *vfscommon.Options, advanced vfsOverrides, s perform
 	if _, over := advanced["vfs_cache_poll_interval"]; !over {
 		opt.CachePollInterval = rfs.Duration(time.Duration(s.CleanupSeconds) * time.Second)
 	}
+	if _, set := advanced["vfs_cache_max_size"]; !set || opt.CacheMaxSize <= 0 || int64(opt.CacheMaxSize) > s.CacheMaxBytes {
+		opt.CacheMaxSize = rfs.SizeSuffix(s.CacheMaxBytes)
+	}
+}
+
+func configureDriveOpts(opt *vfscommon.Options, advanced vfsOverrides, s performanceSpec) {
+	configureReadCache(opt, advanced, s)
 	if _, over := advanced["dir_cache_time"]; !over {
 		opt.DirCacheTime = rfs.Duration(time.Duration(s.DirCacheSeconds) * time.Second)
 	}
 	if _, over := advanced["poll_interval"]; !over {
 		opt.PollInterval = rfs.Duration(time.Duration(s.PollSeconds) * time.Second)
-	}
-	if _, set := advanced["vfs_cache_max_size"]; !set || opt.CacheMaxSize <= 0 || int64(opt.CacheMaxSize) > s.CacheMaxBytes {
-		opt.CacheMaxSize = rfs.SizeSuffix(s.CacheMaxBytes)
 	}
 	opt.WriteBack = rfs.Duration(time.Duration(s.WriteBackSeconds) * time.Second)
 	// Keep dirty recovery asynchronous, including when immediate dispatch was requested.
@@ -190,7 +219,9 @@ func RbPerformanceCanPrefetch(doc string) bool {
 	vfsLock.Lock()
 	defer vfsLock.Unlock()
 	v := vfsInstances[r]
-	return v != nil && v.Opt.SafeWriteback && v.Opt.CacheMode == vfscommon.CacheModeFull
+	mode := driveModeFor(r)
+	return mode != stockDrive && applied[r].mode == mode && v != nil &&
+		v.Opt.CacheMode == vfscommon.CacheModeFull && v.DataCache() != nil
 }
 func instanceBusy(remote string, v *vfs.VFS) bool {
 	if hasHandle(remote, "") || hasReaderCleanups(remote, v) {
@@ -299,7 +330,7 @@ func pendingLocalMutations(root string) map[string]bool {
 		remote := ""
 		if rel, relErr := filepath.Rel(base, p); relErr == nil && rel != "." {
 			part, _, _ := strings.Cut(filepath.ToSlash(rel), "/")
-			remote = strings.TrimPrefix(encoder.OS.ToStandardName(part), aliasCachePrefix)
+			remote = cacheRemoteName(encoder.OS.ToStandardName(part))
 		}
 		pending[remote] = true
 		return nil
@@ -337,7 +368,7 @@ func diskEntries(root string, skip ...map[string]bool) map[string]*persistedEntr
 			r, _, _ := strings.Cut(key, "/")
 			entry := result[key]
 			if entry == nil {
-				entry = &persistedEntry{remote: strings.TrimPrefix(encoder.OS.ToStandardName(r), aliasCachePrefix), rel: rel, root: root}
+				entry = &persistedEntry{remote: cacheRemoteName(encoder.OS.ToStandardName(r)), rel: rel, root: root}
 				result[key] = entry
 			}
 			if walkErr != nil || d == nil || !d.Type().IsRegular() {

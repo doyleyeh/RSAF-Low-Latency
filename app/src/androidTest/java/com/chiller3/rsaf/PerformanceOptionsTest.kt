@@ -7,7 +7,9 @@ import com.chiller3.rsaf.rclone.ImageSequence
 import com.chiller3.rsaf.rclone.PerformanceField
 import com.chiller3.rsaf.rclone.PerformanceOptions
 import com.chiller3.rsaf.rclone.PerformanceProfile
+import com.chiller3.rsaf.rclone.RcloneRpc
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -48,6 +50,26 @@ class PerformanceOptionsTest {
         assertEquals(listOf("004.jpg"), sequence.next("003.jpg", pages, 5).map { it.name })
         assertTrue(sequence.next("cover.jpg", pages, 5).isEmpty())
         assertTrue(sequence.next("003.jpg", pages, 5).isEmpty())
+    }
+
+    @Test fun stockWritesRequireAnExplicitDrivePrefetchOptInAndFullReadCache() {
+        val managed = RcloneRpc.RemoteConfig(mapOf("type" to "drive"))
+        val stock = managed.copy(performanceDisabled = true)
+        val optedIn = RcloneRpc.RemoteConfig(mapOf(
+            "type" to "drive",
+            "rsaf:performance_disabled" to "TRUE",
+            "rsaf:prefetch_with_stock_writes" to "true",
+        ))
+        assertTrue(managed.allowsImagePrefetch)
+        assertFalse(stock.allowsImagePrefetch)
+        assertTrue(optedIn.allowsImagePrefetch)
+        assertFalse(optedIn.copy(type = "alias").allowsImagePrefetch)
+        assertTrue(optedIn.copy(vfsOptions = mapOf("vfs_cache_mode" to "FULL")).allowsImagePrefetch)
+        for (mode in listOf("off", "minimal", "writes")) {
+            val overridden = optedIn.copy(vfsOptions = mapOf("vfs_cache_mode" to mode))
+            assertFalse(overridden.allowsFullReadCache)
+            assertFalse(overridden.allowsImagePrefetch)
+        }
     }
 
     @Test fun randomOrUnlistedReadsNeverWarmOtherPages() {

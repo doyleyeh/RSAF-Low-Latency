@@ -54,10 +54,15 @@ import (
 
 const (
 	// The leading exclamation is outside rclone's configured-remote alphabet.
-	aliasCachePrefix     = "!rsaf-alias-"
-	rsafLegacyVfsCaching = "rsaf:vfs_caching"
-	rsafVfsPrefix        = "rsaf:vfs:"
+	aliasCachePrefix         = "!rsaf-alias-"
+	stockPrefetchCachePrefix = "!rsaf-stock-prefetch-"
+	rsafLegacyVfsCaching     = "rsaf:vfs_caching"
+	rsafVfsPrefix            = "rsaf:vfs:"
 )
+
+func cacheRemoteName(name string) string {
+	return strings.TrimPrefix(strings.TrimPrefix(name, stockPrefetchCachePrefix), aliasCachePrefix)
+}
 
 var (
 	vfsLock          goSync.Mutex
@@ -820,8 +825,10 @@ func getVfs(remote string) (*vfs.VFS, error) {
 
 	v, ok := vfsInstances[remote]
 	spec := getPerformanceSpec()
-	managed := managesDrive(remote)
-	if ok && (applied[remote] != spec || v.Opt.SafeWriteback != managed) && !instanceBusy(remote, v) {
+	mode := driveModeFor(remote)
+	managed := mode == managedDrive
+	expected := mountedPerformance{spec: spec, mode: mode}
+	if ok && applied[remote] != expected && !instanceBusy(remote, v) {
 		v.Shutdown()
 		delete(vfsInstances, remote)
 		ok = false
@@ -852,6 +859,13 @@ func getVfs(remote string) (*vfs.VFS, error) {
 		if kind == "alias" || section.Name != f.Name() {
 			opts.CacheNamespace = aliasCachePrefix + section.Name
 		}
+		if mode == prefetchStockDrive {
+			// An unguarded stock writer must never reload the managed cache's journals.
+			opts.CacheNamespace = stockPrefetchCachePrefix + section.Name
+			if _, custom := overrides["vfs_cache_mode"]; !custom || opts.CacheMode == vfscommon.CacheModeFull {
+				configureReadCache(&opts, overrides, spec)
+			}
+		}
 		if managed {
 			configureDriveOpts(&opts, overrides, spec)
 			opts.ReaderBackupFolders = readerBackupFolders[remote]
@@ -863,11 +877,11 @@ func getVfs(remote string) (*vfs.VFS, error) {
 			ci.Transfers = spec.Transfers
 		}
 		v = vfs.New(ctx, f, &opts)
-		if managed && v.DataCache() == nil {
+		if (managed || (mode == prefetchStockDrive && opts.CacheMode == vfscommon.CacheModeFull)) && v.DataCache() == nil {
 			v.Shutdown()
 			return nil, fmt.Errorf("failed to initialize persistent Drive cache")
 		}
-		applied[remote] = spec
+		applied[remote] = expected
 		vfsInstances[remote] = v
 		if managed {
 			loadReaderCleanups(remote, v)

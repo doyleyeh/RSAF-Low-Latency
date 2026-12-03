@@ -201,6 +201,20 @@ class RcloneProviderTest {
         assertNotEquals(rootDoc, listedRootId(remote))
     }
 
+    @Test
+    fun stockWritePrefetchSurvivesUnrelatedRemoteEdits() {
+        val key = "rsaf:prefetch_with_stock_writes"
+        assertFalse(RcloneRpc.remoteConfigsRaw.getValue(remote).containsKey(key))
+        RcloneRpc.setRemoteConfig(remote, RcloneRpc.RemoteConfig(prefetchWithStockWrites = true))
+        RcloneRpc.setRemoteConfig(remote, RcloneRpc.RemoteConfig(thumbnails = false))
+        assertEquals("true", RcloneRpc.remoteConfigsRaw.getValue(remote)[key])
+        assertEquals(true, RcloneRpc.remoteConfigs.getValue(remote).prefetchWithStockWrites)
+        assertFalse(RcloneRpc.remoteConfigs.getValue(remote).allowsImagePrefetch) // Alias backend
+        RcloneRpc.setRemoteConfig(remote, RcloneRpc.RemoteConfig(prefetchWithStockWrites = false))
+        assertEquals("false", RcloneRpc.remoteConfigsRaw.getValue(remote)[key])
+        assertEquals(false, RcloneRpc.remoteConfigs.getValue(remote).prefetchWithStockWrites)
+    }
+
     @After
     fun deleteTempRemote() {
         // SAF may deliver onRelease after the client has closed its descriptor.

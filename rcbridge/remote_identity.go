@@ -110,7 +110,7 @@ func RbRetireConfigCaches(namesJSON string, errOut *RbError) bool {
 			return false
 		}
 		for _, entry := range entries {
-			remote := strings.TrimPrefix(encoder.OS.ToStandardName(entry.Name()), aliasCachePrefix)
+			remote := cacheRemoteName(encoder.OS.ToStandardName(entry.Name()))
 			if retired[remote] {
 				// Use the enumerated on-disk name, never an input string, as a path component.
 				if err := os.RemoveAll(filepath.Join(base, entry.Name())); err != nil {

@@ -2,20 +2,163 @@
 package rcbridge
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/cache"
 	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/lib/diskusage"
 	"github.com/rclone/rclone/lib/ranges"
 	"github.com/rclone/rclone/vfs/vfscache"
 	"github.com/rclone/rclone/vfs/vfscommon"
+	"github.com/stretchr/testify/require"
 )
+
+type countedMediaFs struct {
+	fs.Fs
+	opens atomic.Int32
+}
+
+type countedMediaObject struct {
+	fs.Object
+	parent *countedMediaFs
+}
+
+func (o countedMediaObject) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
+	o.parent.opens.Add(1)
+	return o.Object.Open(ctx, options...)
+}
+
+func (f *countedMediaFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+	entries, err := f.Fs.List(ctx, dir)
+	for i, e := range entries {
+		if obj, ok := e.(fs.Object); ok {
+			entries[i] = countedMediaObject{obj, f}
+		}
+	}
+	return entries, err
+}
+
+func (f *countedMediaFs) NewObject(ctx context.Context, name string) (fs.Object, error) {
+	obj, err := f.Fs.NewObject(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	return countedMediaObject{obj, f}, nil
+}
+
+func TestStockDrivePrefetchReusesMediaAndOverwritesNormally(t *testing.T) {
+	storageTestConfig(t)
+	const section, remote, page = "Reader", "Reader:", "002.webp"
+	backendDir := t.TempDir()
+	source := filepath.Join(backendDir, page)
+	require.NoError(t, os.WriteFile(source, []byte("page data"), 0600))
+	actual, err := fs.NewFs(context.Background(), backendDir)
+	require.NoError(t, err)
+	f := &countedMediaFs{Fs: actual}
+	cache.Put(remote, f)
+	store := config.Data()
+	store.SetValue(section, "type", "drive")
+	store.SetValue(section, "rsaf:performance_disabled", "true")
+	store.SetValue(section, "rsaf:prefetch_with_stock_writes", "true")
+	// A dirty item in the previous managed cache must never be replayed by a stock writer.
+	recoveryPair(t, config.GetCacheDir(), section+"/uncommitted", "protected", vfscache.Info{Size: 9, Dirty: true, Issue: "conflict-copy"})
+	v, err := getVfs(remote)
+	require.NoError(t, err)
+	require.Equal(t, vfscommon.CacheModeFull, v.Opt.CacheMode)
+	require.False(t, v.Opt.SafeWriteback)
+	require.Zero(t, v.Opt.WriteBack)
+	require.Empty(t, v.Opt.ReaderBackupFolders)
+	require.True(t, RbPerformanceCanPrefetch(remote+page))
+	var fault RbError
+	read := func(speculative bool) {
+		h := RbDocOpen(remote+page, os.O_RDONLY, 0, &fault)
+		require.NotNil(t, h, "%v", fault)
+		if speculative {
+			h.MarkSpeculative()
+		}
+		buf := make([]byte, 9)
+		require.Equal(t, len(buf), h.ReadAt(buf, len(buf), 0, &fault))
+		require.Equal(t, "page data", string(buf))
+		require.True(t, h.Close(&fault))
+	}
+	read(true)
+	opens := f.opens.Load()
+	require.Positive(t, opens)
+	read(false)
+	require.Equal(t, opens, f.opens.Load(), "foreground read downloaded previously prefetched media")
+	h := RbDocOpen(remote+page, os.O_WRONLY|os.O_TRUNC, 0, &fault)
+	require.NotNil(t, h, "%v", fault)
+	data := []byte("updated media")
+	require.Equal(t, len(data), h.WriteAt(data, len(data), 0, &fault))
+	require.True(t, h.Close(&fault), "%v", fault)
+	stored, err := os.ReadFile(source)
+	require.NoError(t, err)
+	require.Equal(t, data, stored)
+	files, err := os.ReadDir(backendDir)
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	require.FileExists(t, filepath.Join(config.GetCacheDir(), "vfs", section, "uncommitted"))
+	require.True(t, busyRemote(remote))
+}
+
+func TestStockDrivePrefetchRespectsOptionsAndActiveHandles(t *testing.T) {
+	storageTestConfig(t)
+	const section, remote = "Reader", "Reader:"
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "page"), []byte("abc"), 0600))
+	f, err := fs.NewFs(context.Background(), dir)
+	require.NoError(t, err)
+	cache.Put(remote, f)
+	store := config.Data()
+	store.SetValue(section, "type", "drive")
+	store.SetValue(section, "rsaf:performance_disabled", "true")
+	store.SetValue(section, rsafVfsPrefix+"vfs_cache_mode", "full")
+	before, err := getVfs(remote)
+	require.NoError(t, err)
+	require.False(t, RbPerformanceCanPrefetch(remote+"page"), "plain stock full cache is not an opt-in")
+	var fault RbError
+	h := RbDocOpen(remote+"page", os.O_RDONLY, 0, &fault)
+	require.NotNil(t, h)
+	store.SetValue(section, "rsaf:prefetch_with_stock_writes", "true")
+	for _, kind := range []string{"alias", "crypt", "local"} {
+		store.SetValue("Other", "type", kind)
+		store.SetValue("Other", "rsaf:performance_disabled", "true")
+		store.SetValue("Other", "rsaf:prefetch_with_stock_writes", "true")
+		require.Equal(t, stockDrive, driveModeFor("Other:"))
+	}
+	during, err := getVfs(remote)
+	require.NoError(t, err)
+	require.Same(t, before, during)
+	require.False(t, RbPerformanceCanPrefetch(remote+"page"))
+	require.True(t, h.Close(&fault))
+	after, err := getVfs(remote)
+	require.NoError(t, err)
+	require.NotSame(t, before, after)
+	require.True(t, RbPerformanceCanPrefetch(remote+"page"))
+	for _, guard := range []*atomic.Bool{&paused, &offline, &metered} {
+		old := guard.Swap(true)
+		require.False(t, RbPerformanceCanPrefetch(remote+"page"))
+		guard.Store(old)
+	}
+	store.SetValue(section, rsafVfsPrefix+"vfs_cache_mode", "writes")
+	RbCacheClearRemote(remote, false)
+	cache.Put(remote, f)
+	limited, err := getVfs(remote)
+	require.NoError(t, err)
+	require.Equal(t, vfscommon.CacheModeWrites, limited.Opt.CacheMode)
+	require.False(t, limited.Opt.SafeWriteback)
+	require.False(t, RbPerformanceCanPrefetch(remote+"page"))
+}
 
 func TestPendingLocalUploadBlocksRebindingAndCleanup(t *testing.T) {
 	root := t.TempDir()
