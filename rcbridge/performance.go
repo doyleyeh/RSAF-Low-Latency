@@ -24,6 +24,7 @@ import (
 	rfs "github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/fspath"
+	"github.com/rclone/rclone/lib/encoder"
 	"github.com/rclone/rclone/vfs"
 	"github.com/rclone/rclone/vfs/vfscache"
 	"github.com/rclone/rclone/vfs/vfscache/writeback"
@@ -192,7 +193,7 @@ func RbPerformanceCanPrefetch(doc string) bool {
 	return v != nil && v.Opt.SafeWriteback && v.Opt.CacheMode == vfscommon.CacheModeFull
 }
 func instanceBusy(remote string, v *vfs.VFS) bool {
-	if hasHandle(remote, "") {
+	if hasHandle(remote, "") || hasReaderCleanups(remote, v) {
 		return true
 	}
 	c := v.DataCache()
@@ -208,6 +209,10 @@ func busyRemote(remote string) bool {
 		if (remote == "" || r == remote) && instanceBusy(r, v) {
 			return true
 		}
+	}
+	mutations := pendingLocalMutations(config.GetCacheDir())
+	if (remote == "" && len(mutations) > 0) || mutations[""] || mutations[strings.TrimSuffix(remote, ":")] {
+		return true
 	}
 	for _, entry := range diskEntries(config.GetCacheDir()) {
 		if (remote == "" || entry.remote == "" || entry.remote+":" == remote) && entry.protected {
@@ -280,6 +285,28 @@ func canonicalRoot(p string) string {
 	}
 	return comparablePath(p)
 }
+
+// A journal can outlive both files during a deletion, or temporarily split the
+// data and metadata across names during a rename. Reopen that remote for replay
+// before allowing config changes or eviction of an inactive cache.
+func pendingLocalMutations(root string) map[string]bool {
+	pending := make(map[string]bool)
+	base := filepath.Join(root, "rsaf-local-mutations")
+	_ = filepath.WalkDir(base, func(p string, entry fs.DirEntry, err error) error {
+		if errors.Is(err, os.ErrNotExist) || (err == nil && entry.IsDir()) {
+			return nil
+		}
+		remote := ""
+		if rel, relErr := filepath.Rel(base, p); relErr == nil && rel != "." {
+			part, _, _ := strings.Cut(filepath.ToSlash(rel), "/")
+			remote = strings.TrimPrefix(encoder.OS.ToStandardName(part), aliasCachePrefix)
+		}
+		pending[remote] = true
+		return nil
+	})
+	return pending
+}
+
 func diskEntries(root string, skip ...map[string]bool) map[string]*persistedEntry {
 	result := map[string]*persistedEntry{}
 	canonical := canonicalRoot(root)
@@ -310,7 +337,7 @@ func diskEntries(root string, skip ...map[string]bool) map[string]*persistedEntr
 			r, _, _ := strings.Cut(key, "/")
 			entry := result[key]
 			if entry == nil {
-				entry = &persistedEntry{remote: strings.TrimPrefix(r, aliasCachePrefix), rel: rel, root: root}
+				entry = &persistedEntry{remote: strings.TrimPrefix(encoder.OS.ToStandardName(r), aliasCachePrefix), rel: rel, root: root}
 				result[key] = entry
 			}
 			if walkErr != nil || d == nil || !d.Type().IsRegular() {
@@ -483,13 +510,21 @@ func RbPerformanceManualRetryRemotes() string {
 	return recoveryRemotes(true)
 }
 
+func manualReaderIssue(issue string) bool {
+	switch issue {
+	case "conflict-copy", "duplicate-name", "remote-location-changed", "preserved-source", "source-changed", "metadata-guard-unavailable":
+		return true
+	}
+	return false
+}
+
 func recoveryRemotes(includeConflicts bool) string {
-	seen := map[string]bool{}
+	seen := pendingLocalMutations(config.GetCacheDir())
+	delete(seen, "")
 	for _, e := range diskEntries(config.GetCacheDir()) {
-		manual := e.info.Issue == "conflict-copy" || e.info.Issue == "duplicate-name" || e.info.Issue == "remote-location-changed"
 		if e.valid && e.data && e.info.Dirty && !e.info.Editing && !e.info.WriterOpen &&
 			e.info.ValidRanges() && e.info.Size == e.bytes && e.remote != "" &&
-			(includeConflicts || !manual) {
+			(includeConflicts || !manualReaderIssue(e.info.Issue)) {
 			seen[e.remote] = true
 		}
 	}
@@ -545,6 +580,7 @@ func sweepWithDiskUsage(clear bool, usage func(string) (diskusage.Info, error)) 
 		}
 	}
 	// Exclude every active VFS root from direct filesystem cleanup, including overlapping aliases.
+	mutations := pendingLocalMutations(config.GetCacheDir())
 	for _, e := range diskEntries(config.GetCacheDir(), roots) {
 		data := comparablePath(filepath.Join(canonical, "vfs", e.rel))
 		active := false
@@ -559,7 +595,7 @@ func sweepWithDiskUsage(clear bool, usage func(string) (diskusage.Info, error)) 
 		}
 		total += e.bytes
 		inactive = append(inactive, e)
-		if !e.protected && e.data && e.meta && e.info.Fingerprint != "" {
+		if !e.protected && !mutations[""] && !mutations[e.remote] && e.data && e.meta && e.info.Fingerprint != "" {
 			candidates = append(candidates, candidate{disk: e, access: e.info.ATime})
 		}
 	}
@@ -637,7 +673,7 @@ func RbPerformanceStatus() string {
 		Failures                                   []string
 		Paused                                     bool
 	}{
-		Failures: []string{}, Paused: paused.Load()}
+		Failures: []string{}, Paused: paused.Load(), PendingCount: readerCleanupCount()}
 	vfsLock.Lock()
 	roots := map[string]bool{}
 	for _, v := range vfsInstances {

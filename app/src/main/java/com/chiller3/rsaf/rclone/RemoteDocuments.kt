@@ -35,6 +35,7 @@ internal object RemoteDocuments {
 
     fun init(context: Context) = PerformanceController.providerLock.write {
         file = AtomicFile(File(context.noBackupFilesDir, "document-roots.json"))
+        ReaderBackupFolders.init(context)
         loaded = false
         upToDate = false
         retryPublication()
@@ -117,6 +118,13 @@ internal object RemoteDocuments {
     private fun expose(bindings: Map<String, Binding>) {
         byName = bindings
         byId = bindings.entries.associate { (name, binding) -> binding.id to name }
+        ReaderBackupFolders.publish(bindings)
+    }
+
+    fun setReaderBackupFolder(id: String, enabled: Boolean) = PerformanceController.providerLock.write {
+        val doc = toNative(id)
+        require(!enabled || Rcbridge.rbIsReaderBackupFolder(doc)) { "Choose a subfolder of a managed Drive connection" }
+        ReaderBackupFolders.set(id, byName.getValue(doc.substringBefore(':')).fingerprint, enabled, byName)
     }
 
     /** Call while holding the provider lock, including before initializing a VFS for recovery. */

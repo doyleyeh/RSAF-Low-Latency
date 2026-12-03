@@ -241,6 +241,11 @@ func RbInit() {
 			fs.Logf(nil, "Interrupted local discard needs another recovery pass")
 		}
 	}
+	for remote, v := range vfsInstances {
+		if v.Opt.SafeWriteback && v.DataCache() != nil {
+			loadReaderCleanups(remote, v)
+		}
+	}
 	vfsLock.Unlock()
 	namespace.Unlock()
 
@@ -286,6 +291,7 @@ func RbReloadCerts() {
 // Note that this is a best-effort operation and it is impossible to completely
 // unload the golang runtime and other things associated with rclone.
 func RbFinalize() {
+	stopReaderCleanupWorkers()
 	librclone.Finalize()
 }
 
@@ -848,6 +854,7 @@ func getVfs(remote string) (*vfs.VFS, error) {
 		}
 		if managed {
 			configureDriveOpts(&opts, overrides, spec)
+			opts.ReaderBackupFolders = readerBackupFolders[remote]
 			if err := validateDriveOpts(&opts); err != nil {
 				return nil, err
 			}
@@ -862,6 +869,9 @@ func getVfs(remote string) (*vfs.VFS, error) {
 		}
 		applied[remote] = spec
 		vfsInstances[remote] = v
+		if managed {
+			loadReaderCleanups(remote, v)
+		}
 
 		// Make Close() synchronous again because we rely on this for the in-use
 		// file tracker in RcloneProvider and also for upload error reporting.
@@ -885,6 +895,9 @@ func getVfsForDoc(doc string) (*vfs.VFS, string, error) {
 	v, err := getVfs(remote)
 	if err != nil {
 		return nil, "", err
+	}
+	if hiddenByReaderCleanup(remote, path, v) {
+		return nil, "", vfs.ENOENT
 	}
 
 	return v, path, nil
@@ -1084,6 +1097,10 @@ func RbDocListDir(doc string, errOut *RbError) *RbDirEntryList {
 
 	for _, fi := range fis {
 		entry := newDirEntry(fi, doc, true)
+		remote, child, _ := fspath.SplitFs(entry.Doc)
+		if fi.IsDir() && hiddenByReaderCleanup(remote, child, v) {
+			continue
+		}
 		// Reader apps count directory children to decide when a chapter is complete.
 		// Drive can mark its own parked, empty first-write reservation in listing metadata.
 		if file, ok := fi.(*vfs.File); ok && entry.Size == 0 {
@@ -1221,6 +1238,19 @@ func tryRename(sourceDoc, targetDoc string, original *renameSource) (progress up
 	if original.vfs != nil && original.vfs != sourceVfs {
 		return progress, syscall.ESTALE
 	}
+	// A closed, journaled file can change its local name while its upload
+	// remains queued. Keep both paths reserved until the new name is visible.
+	if c := sourceVfs.DataCache(); sourceVfs.Opt.SafeWriteback && c != nil && original.node == nil && c.Protected(sourcePath) {
+		remote, _, _ := fspath.SplitFs(sourceDoc)
+		if !hasHandle(remote, sourcePath) {
+			if err := availableRenameTarget(targetVfs, targetDoc, targetPath); err != nil {
+				return progress, err
+			}
+			if handled, err := sourceVfs.TryRenamePending(sourcePath, targetPath); handled || err != nil {
+				return progress, err
+			}
+		}
+	}
 	if err := checkMutation(sourceDoc); err != nil {
 		c := sourceVfs.DataCache()
 		if err != syscall.EBUSY || offline.Load() || paused.Load() || c == nil {
@@ -1248,14 +1278,7 @@ func tryRename(sourceDoc, targetDoc string, original *renameSource) (progress up
 	if original.node != nil && node != original.node {
 		return progress, syscall.ESTALE
 	}
-	if err := checkMutation(targetDoc); err != nil {
-		return progress, err
-	}
-	// The caller selects another filename on EEXIST. Hold the source and
-	// target reservation throughout this final check and the move.
-	if _, err := targetVfs.Stat(targetPath); err == nil {
-		return progress, syscall.EEXIST
-	} else if err != vfs.ENOENT {
+	if err := availableRenameTarget(targetVfs, targetDoc, targetPath); err != nil {
 		return progress, err
 	}
 	var verify func(context.Context, string, string) error
@@ -1288,6 +1311,16 @@ func tryRename(sourceDoc, targetDoc string, original *renameSource) (progress up
 	return progress, nil
 }
 
+func availableRenameTarget(v *vfs.VFS, doc, name string) error {
+	// SAF retries with a numbered filename if the destination already exists.
+	if _, err := v.Stat(name); err == nil {
+		return syscall.EEXIST
+	} else if err != vfs.ENOENT {
+		return err
+	}
+	return checkMutation(doc)
+}
+
 // Delete a document (optionally recursively).
 func RbDocRemove(doc string, recurse bool, errOut *RbError) bool {
 	namespace.RLock()
@@ -1298,10 +1331,6 @@ func RbDocRemove(doc string, recurse bool, errOut *RbError) bool {
 		return false
 	}
 	defer release()
-	if err := checkMutation(doc); err != nil {
-		assignError(errOut, err, syscall.EBUSY)
-		return false
-	}
 	v, path, err := getVfsForDoc(doc)
 	if err != nil {
 		assignError(errOut, err, syscall.EINVAL)
@@ -1314,6 +1343,44 @@ func RbDocRemove(doc string, recurse bool, errOut *RbError) bool {
 		return false
 	}
 
+	if c := v.DataCache(); c != nil && v.Opt.SafeWriteback && recurse && node.IsDir() && strings.HasSuffix(path, "_tmp") && c.CanDeferReplace(path+"/.nomedia") {
+		_, archiveErr := v.Stat(archiveForWorkingDir(path))
+		if archiveErr != vfs.ENOENT {
+			remote, _, _ := fspath.SplitFs(doc)
+			if archiveErr != nil {
+				assignError(errOut, archiveErr, syscall.EIO)
+				return false
+			}
+			if hasHandle(remote, path) {
+				assignError(errOut, syscall.EBUSY, syscall.EBUSY)
+				return false
+			}
+			job, err := captureReaderCleanup(remote, v, node)
+			if err == nil {
+				err = enqueueReaderCleanup(v, job)
+			}
+			if err != nil {
+				assignError(errOut, err, syscall.EBUSY)
+			}
+			return err == nil
+		}
+	}
+	if c := v.DataCache(); v.Opt.SafeWriteback && c != nil && c.Protected(path) {
+		remote, _, _ := fspath.SplitFs(doc)
+		if hasHandle(remote, path) {
+			assignError(errOut, syscall.EBUSY, syscall.EBUSY)
+			return false
+		}
+		err := removeWithPending(v, node, recurse)
+		if err != nil {
+			assignError(errOut, err, syscall.EIO)
+		}
+		return err == nil
+	}
+	if err := checkMutation(doc); err != nil {
+		assignError(errOut, err, syscall.EBUSY)
+		return false
+	}
 	operation := node.Remove
 	if recurse {
 		operation = node.RemoveAll
@@ -1322,10 +1389,64 @@ func RbDocRemove(doc string, recurse bool, errOut *RbError) bool {
 	err = operation()
 	if err != nil {
 		assignError(errOut, err, syscall.EIO)
-		return false
 	}
+	return err == nil
+}
 
-	return true
+// Mihon removes its temporary chapter tree after sealing a CBZ. Honor that
+// request for closed pages that have never reached Drive. Check the whole
+// tree before deleting anything, then recheck each file under its cache lock.
+func removeWithPending(v *vfs.VFS, node vfs.Node, recurse bool) error {
+	c := v.DataCache()
+	if !node.IsDir() {
+		if removed, err := v.TryRemovePending(node.Path()); removed || err != nil {
+			return err
+		}
+		return syscall.EBUSY
+	}
+	if !recurse || node.Path() == "" {
+		return syscall.EBUSY
+	}
+	// An unselected Drive folder keeps the pre-existing busy behavior. A
+	// recursive Drive trash can also trash a child added after the listing.
+	if _, drive := v.Fs().(readerDirRetireBackend); drive {
+		return syscall.EBUSY
+	}
+	if c.PendingRenameSourceUnder(node.Path()) {
+		return syscall.EBUSY
+	}
+	prefix := node.Path() + "/"
+	for _, e := range c.Entries() {
+		if !strings.HasPrefix(e.Name, prefix) {
+			continue
+		}
+		if e.Busy || e.Issue != "" || (e.Dirty && !c.CanRemovePending(e.Name)) {
+			return syscall.EBUSY
+		}
+	}
+	return removeClosedTree(v, node)
+}
+
+func removeClosedTree(v *vfs.VFS, node vfs.Node) error {
+	if !node.IsDir() {
+		if v.DataCache().Protected(node.Path()) {
+			if removed, err := v.TryRemovePending(node.Path()); removed || err != nil {
+				return err
+			}
+			return syscall.EBUSY
+		}
+		return node.Remove()
+	}
+	children, err := node.(*vfs.Dir).ReadDirAll()
+	if err != nil {
+		return err
+	}
+	for _, child := range children {
+		if err := removeClosedTree(v, child); err != nil {
+			return err
+		}
+	}
+	return node.Remove()
 }
 
 // Copy or move a document. If the target exists, its type (directory or not)

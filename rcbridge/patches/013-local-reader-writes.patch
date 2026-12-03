@@ -1,0 +1,1505 @@
+diff --git a/backend/drive/safe_retarget.go b/backend/drive/safe_retarget.go
+new file mode 100644
+index 0000000..9b06f78
+--- /dev/null
++++ b/backend/drive/safe_retarget.go
+@@ -0,0 +1,71 @@
++package drive
++
++import (
++	"context"
++	"errors"
++	"path"
++	"strings"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fs/hash"
++	driveapi "google.golang.org/api/drive/v3"
++)
++
++// A cancelled create may reach Drive after its local caller has returned.
++// Reuse the reserved ID even when no GET can see it yet. Never update another
++// object's contents, or move an object whose original location or bytes changed.
++func (f *Fs) SafeRetargetCreate(ctx context.Context, id, from, to string, payload fs.Object) (fs.Object, error) {
++	return f.retarget(ctx, id, from, to, payload, true)
++}
++
++func (f *Fs) SafeMoveVerified(ctx context.Context, id, from, to string, payload fs.Object) (fs.Object, error) {
++	return f.retarget(ctx, id, from, to, payload, false)
++}
++
++func (f *Fs) HasConditionalRenameProof(ctx context.Context) bool { return f.hasMediaProof(ctx) }
++
++func (f *Fs) retarget(ctx context.Context, id, from, to string, payload fs.Object, mayCreate bool) (fs.Object, error) {
++	if id == "" || path.Dir(from) != path.Dir(to) {
++		return nil, errors.New("invalid reserved Drive rename")
++	}
++	visible, err := f.visibleNameIDs(ctx, to)
++	if err != nil {
++		return nil, err
++	}
++	if len(visible) > 0 && (len(visible) != 1 || visible[0] != id) {
++		return nil, ambiguousName{}
++	}
++	current, err := f.reservationInfo(ctx, id)
++	if mayCreate && errors.Is(err, fs.ErrorObjectNotFound) {
++		// A late create under the old name can win this race. The first
++		// request then gets a 409; the next reconciliation finds that ID.
++		return f.SafeCreate(ctx, id, to, payload)
++	}
++	if err != nil {
++		return nil, err
++	}
++	if f.requireCommitLocation(ctx, to, id, current) == nil {
++		return f.newObjectWithInfo(ctx, to, current)
++	}
++	if err = f.requireCommitLocation(ctx, from, id, current); err != nil {
++		return nil, err
++	}
++	sum, err := payload.Hash(ctx, hash.MD5)
++	if err != nil {
++		return nil, err
++	}
++	if sum == "" || current.Size != payload.Size() || !strings.EqualFold(current.Md5Checksum, sum) {
++		return nil, errors.New("original Drive upload has changed")
++	}
++	if err = f.SafeCheckName(ctx, id, from); err != nil {
++		return nil, err
++	}
++	updated, err := f.reservationMetadata(ctx, id, &driveapi.File{Name: f.opt.Enc.FromStandardName(path.Base(to))}, strongValidator(current))
++	if err != nil {
++		return nil, err
++	}
++	if err = f.requireCommitLocation(ctx, to, id, updated); err != nil {
++		return nil, err
++	}
++	return f.newObjectWithInfo(ctx, to, updated)
++}
+diff --git a/backend/drive/safe_retarget_test.go b/backend/drive/safe_retarget_test.go
+new file mode 100644
+index 0000000..7c78762
+--- /dev/null
++++ b/backend/drive/safe_retarget_test.go
+@@ -0,0 +1,100 @@
++package drive
++
++import (
++	"context"
++	"crypto/md5"
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"path"
++	"strings"
++	"sync"
++	"testing"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fstest/mockobject"
++	"github.com/rclone/rclone/lib/dircache"
++	"github.com/stretchr/testify/require"
++	driveapi "google.golang.org/api/drive/v3"
++)
++
++func TestRetargetAnAcknowledgedDriveCreate(t *testing.T) {
++	const from, to, id = "001.tmp", "001.png", "reserved-id"
++	for _, tc := range []struct {
++		name                     string
++		collision, changed, lost bool
++	}{
++		{"source reached Drive", false, false, false}, {"lost move acknowledgment", false, false, true},
++		{"competing destination", true, false, false}, {"independently edited source", false, true, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			object := func(id, name, body string) *driveapi.File {
++				return &driveapi.File{Id: id, Name: name, Parents: []string{"book"}, MimeType: "application/octet-stream", Size: int64(len(body)), Md5Checksum: fmt.Sprintf("%x", md5.Sum([]byte(body))), ModifiedTime: "2026-01-01T00:00:00Z"}
++			}
++			body := "complete"
++			if tc.changed {
++				body = "external"
++			}
++			files := map[string]*driveapi.File{id: object(id, from, body)}
++			if tc.collision {
++				files["other"] = object("other", to, "different")
++			}
++			moves := 0
++			f := newPermissionTestFs(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				w.Header().Set("Content-Type", "application/json")
++				k := path.Base(r.URL.Path)
++				if k == "files" {
++					var list driveapi.FileList
++					for _, v := range files {
++						if strings.Contains(r.URL.Query().Get("q"), "name='"+v.Name+"'") {
++							list.Files = append(list.Files, v)
++						}
++					}
++					_ = json.NewEncoder(w).Encode(list)
++					return
++				}
++				v := files[k]
++				if v == nil {
++					http.NotFound(w, r)
++					return
++				}
++				if r.Method == http.MethodPatch {
++					var update driveapi.File
++					if err := json.NewDecoder(r.Body).Decode(&update); err != nil {
++						http.Error(w, "invalid metadata", 400)
++						return
++					}
++					v.Name = update.Name
++					moves++
++					if tc.lost && moves == 1 {
++						http.Error(w, "lost response", 503)
++						return
++					}
++				}
++				w.Header().Set("ETag", "\"version\"")
++				_ = json.NewEncoder(w).Encode(v)
++			}))
++			f.dirResourceKeys = new(sync.Map)
++			f.rootFolderID = "book"
++			f.dirCache = dircache.New("", "book", f)
++			f.features = &fs.Features{}
++			f.opt.SkipGdocs = true
++			src := mockobject.New(from).WithContent([]byte("complete"), mockobject.SeekModeNone)
++			o, err := f.SafeRetargetCreate(context.Background(), id, from, to, src)
++			if tc.collision || tc.changed {
++				require.Error(t, err)
++				require.Zero(t, moves)
++				require.Equal(t, from, files[id].Name)
++				return
++			}
++			if tc.lost {
++				require.Error(t, err)
++				o, err = f.SafeMoveVerified(context.Background(), id, from, to, src)
++			}
++			require.NoError(t, err)
++			require.Equal(t, id, o.(fs.IDer).ID())
++			require.Equal(t, 1, moves)
++			require.Equal(t, to, files[id].Name)
++		})
++	}
++}
+diff --git a/vfs/dir.go b/vfs/dir.go
+index 9c5c78d..12c8b39 100644
+--- a/vfs/dir.go
++++ b/vfs/dir.go
+@@ -743,6 +743,9 @@ func (d *Dir) _readDirFromEntries(entries fs.DirEntries, dirTree dirtree.DirTree
+ 	var err error
+ 	mv := d._newManageVirtuals()
+ 	for _, entry := range entries {
++		if d.vfs.cache != nil && d.vfs.cache.HiddenRenameSource(entry) {
++			continue
++		}
+ 		name := path.Base(entry.Remote())
+ 		if d.vfs.Opt.Links {
+ 			name, _ = strings.CutSuffix(name, fs.LinkSuffix)
+diff --git a/vfs/pending_rename.go b/vfs/pending_rename.go
+new file mode 100644
+index 0000000..97b7f5b
+--- /dev/null
++++ b/vfs/pending_rename.go
+@@ -0,0 +1,67 @@
++package vfs
++
++import "errors"
++
++// TryRenamePending publishes a sealed cache file under its final name while
++// write-back is pending. The caller reserves both paths against other mutations.
++// A resumed edit retains its original remote identity until its upload verifies.
++func (vfs *VFS) TryRenamePending(from, to string) (bool, error) {
++	if !vfs.Opt.SafeWriteback || vfs.cache == nil || vfs.cache.DirtyItem(from) == nil {
++		return false, nil
++	}
++	if vfs.Opt.ReadOnly {
++		return true, EROFS
++	}
++	oldDir, oldLeaf, err := vfs.StatParent(from)
++	if err != nil {
++		return true, err
++	}
++	newDir, newLeaf, err := vfs.StatParent(to)
++	if err != nil {
++		return true, err
++	}
++	if err = newDir.checkName(newLeaf); err != nil {
++		return true, err
++	}
++	node, err := oldDir.Stat(oldLeaf)
++	if err != nil {
++		return true, err
++	}
++	f, ok := node.(*File)
++	if !ok {
++		return false, nil
++	}
++	if _, err = newDir.Stat(newLeaf); err == nil {
++		return true, EEXIST
++	} else if !errors.Is(err, ENOENT) {
++		return true, err
++	}
++	return vfs.cache.TryRenamePending(from, to, func() {
++		newDirPath := newDir.Path()
++		f.mu.Lock()
++		f.d, f.dPath, f.leaf = newDir, newDirPath, newLeaf
++		f.o = nil
++		f.mu.Unlock()
++		oldDir.delObject(oldLeaf)
++		newDir.addObject(f)
++	})
++}
++
++// TryRemovePending honours an explicit deletion of an entirely local create.
++func (vfs *VFS) TryRemovePending(name string) (bool, error) {
++	if !vfs.Opt.SafeWriteback || vfs.cache == nil || !vfs.cache.CanRemovePending(name) {
++		return false, nil
++	}
++	if vfs.Opt.ReadOnly {
++		return true, EROFS
++	}
++	parent, leaf, err := vfs.StatParent(name)
++	if err != nil {
++		return true, err
++	}
++	removed, err := vfs.cache.TryRemovePending(name)
++	if err == nil && removed {
++		parent.delObject(leaf)
++	}
++	return removed, err
++}
+diff --git a/vfs/vfs.go b/vfs/vfs.go
+index 09d1a5b..cda97a6 100644
+--- a/vfs/vfs.go
++++ b/vfs/vfs.go
+@@ -385,6 +385,13 @@ func (vfs *VFS) SetCacheMode(cacheMode vfscommon.CacheMode) {
+ 		vfs.Opt.CacheMode = cacheMode
+ 		vfs.cancelCache = cancel
+ 		vfs.cache = cache
++		// AddVirtual can read a parent during replay before vfs.cache is installed.
++		for _, dir := range cache.RecoveredRenameDirs() {
++			if dir == "." {
++				dir = ""
++			}
++			vfs.root.invalidateDir(dir)
++		}
+ 	}
+ }
+ 
+diff --git a/vfs/vfscache/active_generation_test.go b/vfs/vfscache/active_generation_test.go
+new file mode 100644
+index 0000000..c98cab8
+--- /dev/null
++++ b/vfs/vfscache/active_generation_test.go
+@@ -0,0 +1,67 @@
++package vfscache
++
++import (
++	"context"
++	"strconv"
++	"testing"
++	"time"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/stretchr/testify/require"
++)
++
++type activeGallerySave struct {
++	*generationFixture
++	started  chan struct{}
++	received bool
++}
++
++func (f *activeGallerySave) SafeCreate(ctx context.Context, id, name string, src fs.Object) (fs.Object, error) {
++	if f.started != nil {
++		started := f.started
++		f.started = nil
++		if f.received {
++			if _, err := f.replayBackend.SafeCreate(ctx, id, name, src); err != nil {
++				return nil, err
++			}
++		}
++		close(started)
++		<-ctx.Done()
++		return nil, ctx.Err()
++	}
++	return f.replayBackend.SafeCreate(ctx, id, name, src)
++}
++
++func TestOverwriteGalleryMetadataDuringActiveCreate(t *testing.T) {
++	for _, received := range []bool{true, false} {
++		t.Run("received="+strconv.FormatBool(received), func(t *testing.T) {
++			r, c := newSafetyCache(t)
++			c.opt.SafeWriteback = true
++			c.opt.WriteBack = 1 << 50
++			c.writeback.SetPaused(true)
++			started := make(chan struct{})
++			f := &activeGallerySave{generationFixture: &generationFixture{&emptyCommitFixture{replayBackend: &replayBackend{Fs: c.fremote, ids: map[string]string{}}}}, started: started, received: received}
++			c.fremote = f
++			name := ".ehviewer"
++			i := c.Item(name)
++			itemWrite(t, i, "old")
++			require.NoError(t, i.Close(nil))
++			c.Nudge(name)
++			c.writeback.SetPaused(false)
++			select {
++			case <-started:
++			case <-time.After(5 * time.Second):
++				t.Fatal("initial media never started")
++			}
++			require.NoError(t, i.Open(nil))
++			require.NoError(t, i.Truncate(0))
++			_, err := i.WriteAt([]byte("latest"), 0)
++			require.NoError(t, err)
++			require.NoError(t, i.Close(nil))
++			require.NoError(t, i.store(context.Background(), nil))
++			checkObject(t, r, name, "latest")
++			require.Len(t, f.ids, 1)
++			c.writeback.Remove(i.writeBackID)
++		})
++	}
++}
+diff --git a/vfs/vfscache/cache.go b/vfs/vfscache/cache.go
+index 406dc78..81d6c74 100644
+--- a/vfs/vfscache/cache.go
++++ b/vfs/vfscache/cache.go
+@@ -40,7 +40,9 @@ import (
+ 
+ // Cache opened files
+ type Cache struct {
+-	replayMu sync.Mutex
++	renameSources       sync.Map // logically removed source path -> item that still needs it
++	recoveredRenameDirs []string // populated during initial replay, before New returns
++	replayMu            sync.Mutex
+ 	// read only - no locking needed to read these
+ 	ctx        context.Context      // context for cache lifetime
+ 	fremote    fs.Fs                // fs for the remote we are caching
+@@ -136,6 +138,10 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
+ 		avFn:       avFn,
+ 	}
+ 
++	if err := c.recoverLocalMutations(); err != nil {
++		return nil, fmt.Errorf("recovering local cache mutation: %w", err)
++	}
++
+ 	// load in the cache and metadata off disk
+ 	err = c.reload(ctx)
+ 	if err != nil {
+@@ -552,6 +558,10 @@ func (c *Cache) reload(ctx context.Context) error {
+ 			}
+ 			item, found := c.get(name)
+ 			if !found {
++				if from := item.info.RenameFrom; from != "" && item.info.Dirty {
++					c.renameSources.Store(from, item)
++					c.recoveredRenameDirs = append(c.recoveredRenameDirs, path.Dir(from))
++				}
+ 				err := item.reload(ctx)
+ 				if err != nil {
+ 					item.mu.Lock()
+diff --git a/vfs/vfscache/generation_test.go b/vfs/vfscache/generation_test.go
+new file mode 100644
+index 0000000..8d19106
+--- /dev/null
++++ b/vfs/vfscache/generation_test.go
+@@ -0,0 +1,93 @@
++package vfscache
++
++import (
++	"context"
++	"errors"
++	"testing"
++	"time"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/stretchr/testify/require"
++)
++
++type generationFixture struct{ *emptyCommitFixture }
++
++func (f *generationFixture) SafeReplace(ctx context.Context, id, name string, payload fs.Object, fingerprint string) (fs.Object, bool, error) {
++	obj, err := f.NewObject(ctx, name)
++	if err != nil {
++		return nil, false, err
++	}
++	if f.ids[id] != name || fs.Fingerprint(ctx, obj, false) != fingerprint {
++		return nil, false, nil
++	}
++	stream, err := payload.Open(ctx)
++	if err != nil {
++		return nil, false, err
++	}
++	defer stream.Close()
++	err = obj.Update(ctx, stream, namedObject{payload, name})
++	return obj, true, err
++}
++
++func TestReopenUnacknowledgedGalleryMetadata(t *testing.T) {
++	const name = ".ehviewer"
++	for _, tc := range []struct {
++		name               string
++		received, external bool
++	}{
++		{"previous request reached Drive", true, false}, {"previous request still missing", false, false},
++		{"same ID independently edited", true, true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			ctx := context.Background()
++			r, c := newSafetyCache(t)
++			c.opt.SafeWriteback = true
++			c.opt.WriteBack = 1 << 50
++			c.writeback.SetPaused(true)
++			f := &generationFixture{&emptyCommitFixture{replayBackend: &replayBackend{Fs: c.fremote, ids: map[string]string{}, loseAck: true}}}
++			c.fremote = f
++			i := c.Item(name)
++			itemWrite(t, i, "previous gallery state")
++			require.NoError(t, i.Close(nil))
++			require.Error(t, i.store(ctx, nil))
++			if !tc.received {
++				o, err := f.NewObject(ctx, name)
++				require.NoError(t, err)
++				require.NoError(t, o.Remove(ctx))
++				delete(f.ids, "reserved-1")
++			}
++			if tc.external {
++				r.WriteObject(ctx, name, "independent edit", time.Now().Add(time.Hour))
++			}
++			edited := newItem(c, name)
++			require.NoError(t, edited.Open(nil))
++			require.NoError(t, edited.Truncate(0))
++			_, err := edited.WriteAt([]byte("next"), 0)
++			require.NoError(t, err)
++			require.NoError(t, edited.Close(nil))
++			reloaded := newItem(c, name)
++			require.NoError(t, reloaded.recoveryErr)
++			require.NoError(t, reloaded.Open(nil))
++			b := make([]byte, 4)
++			_, err = reloaded.ReadAt(b, 0)
++			require.NoError(t, err)
++			require.Equal(t, "next", string(b))
++			require.NoError(t, reloaded.Close(nil))
++			if !tc.received {
++				_, err = f.NewObject(ctx, name)
++				require.True(t, errors.Is(err, fs.ErrorObjectNotFound))
++			}
++			err = reloaded.store(ctx, nil)
++			if tc.external {
++				require.ErrorIs(t, err, errSavedConflict)
++				checkObject(t, r, name, "independent edit")
++				checkObject(t, r, f.ids["reserved-2"], "next")
++				return
++			}
++			require.NoError(t, err)
++			require.False(t, reloaded.IsDirty())
++			checkObject(t, r, name, "next")
++			require.Len(t, f.ids, 1)
++		})
++	}
++}
+diff --git a/vfs/vfscache/item.go b/vfs/vfscache/item.go
+index ec72a6f..ccf2f2f 100644
+--- a/vfs/vfscache/item.go
++++ b/vfs/vfscache/item.go
+@@ -91,20 +91,25 @@ type pendingEmptyCreate struct {
+ 
+ // Info is persisted to backing store
+ type Info struct {
+-	PendingEmpty *pendingEmptyCreate `json:",omitempty"`
+-	FillEmpty    bool                `json:",omitempty"`
+-	WriterOpen   bool                `json:",omitempty"`
+-	BaseID       string              `json:",omitempty"`
+-	CommitID     string              `json:",omitempty"`
+-	Conflict     bool                `json:",omitempty"`
+-	Editing      bool                `json:",omitempty"`
+-	Issue        string              `json:",omitempty"`
+-	ModTime      time.Time           // last time file was modified
+-	ATime        time.Time           // last time file was accessed
+-	Size         int64               // size of the file
+-	Rs           ranges.Ranges       // which parts of the file are present
+-	Fingerprint  string              // fingerprint of remote object
+-	Dirty        bool                // set if the backing file has been modified
++	FinishSource bool                  `json:",omitempty"`
++	MoveID       string                `json:",omitempty"`
++	Submitted    *submittedGeneration  `json:",omitempty"`
++	Previous     []submittedGeneration `json:",omitempty"`
++	RenameFrom   string                `json:",omitempty"`
++	PendingEmpty *pendingEmptyCreate   `json:",omitempty"`
++	FillEmpty    bool                  `json:",omitempty"`
++	WriterOpen   bool                  `json:",omitempty"`
++	BaseID       string                `json:",omitempty"`
++	CommitID     string                `json:",omitempty"`
++	Conflict     bool                  `json:",omitempty"`
++	Editing      bool                  `json:",omitempty"`
++	Issue        string                `json:",omitempty"`
++	ModTime      time.Time             // last time file was modified
++	ATime        time.Time             // last time file was accessed
++	Size         int64                 // size of the file
++	Rs           ranges.Ranges         // which parts of the file are present
++	Fingerprint  string                // fingerprint of remote object
++	Dirty        bool                  // set if the backing file has been modified
+ }
+ 
+ // Items are a slice of *Item ordered by ATime
+@@ -744,13 +749,25 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
+ 	previousIssue := item.info.Issue
+ 	item.info.Dirty = false
+ 	item.info.Issue = ""
++	previous, submitted := item.info.Previous, item.info.Submitted
++	item.info.Previous, item.info.Submitted = nil, nil
++	originalID, finishSource := item.info.MoveID, item.info.FinishSource
++	item.info.MoveID, item.info.FinishSource = "", false
++	originalName := item.info.RenameFrom
++	item.info.RenameFrom = ""
+ 	err = item._save()
+ 	if err != nil {
+ 		item.info.Dirty = true
+ 		item.info.Issue = previousIssue
++		item.info.RenameFrom = originalName
++		item.info.MoveID, item.info.FinishSource = originalID, finishSource
++		item.info.Previous, item.info.Submitted = previous, submitted
+ 		return err
+ 	}
+ 
++	if originalName != "" {
++		item.c.renameSources.Delete(originalName)
++	}
+ 	if item.c.opt.SafeWriteback {
+ 		RecordActivity("")
+ 	}
+diff --git a/vfs/vfscache/local_rename.go b/vfs/vfscache/local_rename.go
+new file mode 100644
+index 0000000..bad8f6f
+--- /dev/null
++++ b/vfs/vfscache/local_rename.go
+@@ -0,0 +1,355 @@
++package vfscache
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/json"
++	"errors"
++	"fmt"
++	iofs "io/fs"
++	"os"
++	"path"
++	"path/filepath"
++	"syscall"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fs/config"
++	"github.com/rclone/rclone/lib/ranges"
++)
++
++// Retarget an ambiguous first upload using its reserved object ID. A backend must
++// retain an independent edit to either filename, including after a lost response.
++type retargetBackend interface {
++	SafeRetargetCreate(context.Context, string, string, string, fs.Object) (fs.Object, error)
++}
++
++type localMutation struct {
++	FinishSource bool
++	Source       string
++	Target       string // empty for an explicit deletion of a never-submitted create
++	RemoteFrom   string
++}
++
++func (c *Cache) mutationDir() string {
++	return filepath.Join(config.GetCacheDir(), "rsaf-local-mutations", fmt.Sprintf("%x", sha256.Sum256([]byte(c.root))))
++}
++
++func (m localMutation) filename() string {
++	return fmt.Sprintf("%x.json", sha256.Sum256([]byte(m.Source)))
++}
++
++func validCacheName(name string) bool {
++	return name != "." && iofs.ValidPath(name) && filepath.IsLocal(toOSPath(name))
++}
++
++// Each filesystem step is replayable. Refuse to overwrite a second payload or
++// guess which file is right after independent changes to the cache.
++func moveOnce(from, to string) error {
++	_, srcErr := os.Stat(from)
++	_, dstErr := os.Stat(to)
++	if os.IsNotExist(srcErr) && dstErr == nil {
++		return nil
++	}
++	if srcErr != nil {
++		return srcErr
++	}
++	if dstErr == nil {
++		return os.ErrExist
++	}
++	if !os.IsNotExist(dstErr) {
++		return dstErr
++	}
++	if err := os.MkdirAll(filepath.Dir(to), 0700); err != nil {
++		return err
++	}
++	return os.Rename(from, to)
++}
++
++func unlinkIfPresent(p string) error {
++	err := os.Remove(p)
++	if os.IsNotExist(err) {
++		return nil
++	}
++	return err
++}
++
++func (m localMutation) apply(c *Cache) error {
++	if !validCacheName(m.Source) || (m.Target != "" && (!validCacheName(m.Target) || m.Target == m.Source)) ||
++		(m.RemoteFrom != "" && (!validCacheName(m.RemoteFrom) || path.Dir(m.RemoteFrom) != path.Dir(m.Target))) {
++		return errors.New("invalid cache mutation journal")
++	}
++	for _, resolve := range []func(string) string{c.toOSPath, c.toOSPathMeta} {
++		from := resolve(m.Source)
++		if m.Target == "" {
++			if err := unlinkIfPresent(from); err != nil {
++				return err
++			}
++		} else {
++			to := resolve(m.Target)
++			if err := moveOnce(from, to); err != nil {
++				return err
++			}
++			if err := syncParents(filepath.Dir(to), config.GetCacheDir()); err != nil {
++				return err
++			}
++		}
++		if err := syncParents(filepath.Dir(from), config.GetCacheDir()); err != nil {
++			return err
++		}
++	}
++	if m.RemoteFrom != "" {
++		meta := c.toOSPathMeta(m.Target)
++		data, err := os.ReadFile(meta)
++		if err != nil {
++			return err
++		}
++		var info Info
++		if err = json.Unmarshal(data, &info); err != nil {
++			return err
++		}
++		if !info.Dirty || (!m.FinishSource && info.CommitID == "") {
++			return errors.New("missing reserved identity in rename journal")
++		}
++		info.RenameFrom = m.RemoteFrom
++		info.FinishSource = m.FinishSource
++		if err = writeAtomicInfo(meta, info); err != nil {
++			return err
++		}
++	}
++	dir := c.mutationDir()
++	if err := os.Remove(filepath.Join(dir, m.filename())); err != nil {
++		return err
++	}
++	return syncParents(dir, dir)
++}
++
++func (c *Cache) recoverLocalMutations() error {
++	dir := c.mutationDir()
++	entries, err := os.ReadDir(dir)
++	if os.IsNotExist(err) {
++		return nil
++	}
++	if err != nil {
++		return err
++	}
++	for _, e := range entries {
++		data, err := os.ReadFile(filepath.Join(dir, e.Name()))
++		if err != nil {
++			return err
++		}
++		var m localMutation
++		if err = json.Unmarshal(data, &m); err != nil {
++			return err
++		}
++		if m.filename() != e.Name() {
++			return errors.New("unrecognized local mutation journal")
++		}
++		if err = m.apply(c); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++// The bridge reserves the path and the cache checks that the final writer
++// sealed every byte. Recovery entries, open descriptors and uncertain
++// operations cannot be redirected by a reader.
++func (info Info) continuingPromotion() bool { return info.FillEmpty }
++
++func (i *Item) sealedMutation() bool {
++	f := i.info
++	return i.c.opt.SafeWriteback && f.Dirty && !f.Editing && !f.WriterOpen && f.RenameFrom == "" &&
++		(!f.Conflict || f.continuingPromotion()) && (f.Issue == "" || f.Issue == "network-or-verification") &&
++		i.recoveryErr == nil && i.opens == 0 && i.pins == 0 && i.writers == 0 && i.pendingAccesses == 0 &&
++		i.fd == nil && !i.beingReset && i.closing == nil && i.graceTimer == nil &&
++		f.ValidRanges() && (f.Size == 0 || f.Rs.Present(ranges.Range{Pos: 0, Size: f.Size}))
++}
++
++func (i *Item) newGeneration() bool {
++	f := i.info
++	return i.o == nil && f.BaseID == "" && f.Fingerprint == "" && f.PendingEmpty == nil && len(f.Previous) == 0
++}
++
++func (c *Cache) CanRemovePending(name string) bool {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	i := c.item[name]
++	if i == nil {
++		return false
++	}
++	i.mu.Lock()
++	defer i.mu.Unlock()
++	return i.sealedMutation() && i.newGeneration() && i.info.CommitID == ""
++}
++
++// Provider must hold its source/destination namespace reservations. Recheck
++// eligibility after joining the transfer: cancellation may race a committed ID.
++func (c *Cache) mutatePending(name, to string, publish func()) (bool, error) {
++	if !c.opt.SafeWriteback || !validCacheName(name) || (to != "" && (!validCacheName(to) || to == name)) {
++		return false, nil
++	}
++	c.mu.Lock()
++	i := c.item[name]
++	c.mu.Unlock()
++	if i == nil {
++		return false, nil
++	}
++	// A new local create does not need a network capability check. Resumed
++	// writes require the verified conditional endpoint or an explicitly
++	// selected reader folder with a preservation policy.
++	i.mu.Lock()
++	needsPolicy := !i.newGeneration() && i.info.PendingEmpty == nil && !i.info.continuingPromotion()
++	i.mu.Unlock()
++	basedAllowed := !needsPolicy
++	if to != "" && needsPolicy {
++		if policy, ok := any(c).(interface{ CanDeferReplace(string) bool }); ok {
++			basedAllowed = policy.CanDeferReplace(name)
++		}
++		if !basedAllowed {
++			if proof, ok := c.fremote.(interface{ HasConditionalRenameProof(context.Context) bool }); ok {
++				basedAllowed = proof.HasConditionalRenameProof(c.ctx)
++			}
++		}
++	}
++	eligible := func() bool {
++		if !i.sealedMutation() {
++			return false
++		}
++		if i.newGeneration() && i.info.CommitID == "" {
++			return true
++		}
++		if to == "" || path.Dir(name) != path.Dir(to) {
++			return false
++		}
++		if i.newGeneration() {
++			_, ok := c.fremote.(retargetBackend)
++			return ok
++		}
++		_, ok := c.fremote.(verifiedMoveBackend)
++		return basedAllowed && ok
++	}
++	i.mu.Lock()
++	if !eligible() {
++		i.mu.Unlock()
++		return false, nil
++	}
++	id := i.writeBackID
++	i.mu.Unlock()
++
++	put, found := c.writeback.Take(id)
++	if !found {
++		return false, nil
++	}
++	var resume, published bool
++	var size int64
++	defer func() {
++		if published && publish != nil {
++			publish()
++		}
++		if resume {
++			c.writeback.Add(id, i.GetName(), size, false, put)
++		}
++	}()
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	i.mu.Lock()
++	defer i.mu.Unlock()
++	resume, size = i.info.Dirty, i.info.Size
++	if c.item[name] != i || !eligible() {
++		return false, nil
++	}
++	m := localMutation{Source: name, Target: to}
++	if to != "" {
++		if target := c.item[to]; target != nil {
++			target.mu.Lock()
++			busy := target.info.Dirty || target.recoveryErr != nil || target.opens != 0 || target.pins != 0 || target.writers != 0
++			target.mu.Unlock()
++			if busy {
++				return true, syscall.EBUSY
++			}
++		}
++		for _, p := range []string{c.toOSPath(to), c.toOSPathMeta(to)} {
++			if _, err := os.Lstat(p); err == nil {
++				return false, nil
++			} else if !os.IsNotExist(err) {
++				return true, err
++			}
++		}
++		m.FinishSource = !i.newGeneration()
++		if m.FinishSource || i.info.CommitID != "" {
++			m.RemoteFrom = name
++		}
++
++	}
++	dir := c.mutationDir()
++	if err := os.MkdirAll(dir, 0700); err != nil {
++		return true, err
++	}
++	journal := filepath.Join(dir, m.filename())
++	if _, err := os.Stat(journal); err == nil {
++		return true, syscall.EBUSY
++	} else if !os.IsNotExist(err) {
++		return true, err
++	}
++	err := writeAtomicInfo(journal, m)
++	if err == nil {
++		err = m.apply(c)
++	} else if _, statErr := os.Lstat(journal); os.IsNotExist(statErr) {
++		return true, err
++	}
++	if err != nil {
++		// The journal may have reached disk even when its directory sync
++		// failed. Keep both paths protected until startup completes replay.
++		i.recoveryErr = err
++		resume = false
++		if to != "" {
++			target, _ := c._get(to)
++			target.mu.Lock()
++			target.recoveryErr = err
++			target.mu.Unlock()
++		}
++		return true, err
++	}
++	delete(c.item, name)
++	delete(c.errItems, name)
++	if to == "" {
++		resume = false
++		c.used = max(0, c.used-i.info.Rs.Size())
++	} else {
++		if m.RemoteFrom != "" {
++			c.renameSources.Store(m.RemoteFrom, i)
++		}
++		i.info.RenameFrom = m.RemoteFrom
++		i.info.FinishSource = m.FinishSource
++		i.o = nil
++		i.name = to
++		c.item[to] = i
++	}
++	published = true
++	return true, nil
++}
++
++func (c *Cache) TryRemovePending(name string) (bool, error) { return c.mutatePending(name, "", nil) }
++func (c *Cache) TryRenamePending(name, to string, publish func()) (bool, error) {
++	return c.mutatePending(name, to, publish)
++}
++
++// Suppress only the old object from a pending Drive move. A new object at
++// the same temporary name has independent identity and remains visible.
++func (c *Cache) HiddenRenameSource(entry fs.DirEntry) bool {
++	if entry != nil {
++		if source, ok := c.renameSources.Load(entry.Remote()); ok {
++			if id, ok := entry.(fs.IDer); ok && id.ID() != "" {
++				item := source.(*Item)
++				item.mu.Lock()
++				defer item.mu.Unlock()
++				f := item.info
++				return id.ID() == f.BaseID || id.ID() == f.CommitID || id.ID() == f.MoveID ||
++					(f.PendingEmpty != nil && id.ID() == f.PendingEmpty.ID)
++			}
++		}
++	}
++	return false
++}
++
++func (c *Cache) RecoveredRenameDirs() []string { return c.recoveredRenameDirs }
+diff --git a/vfs/vfscache/local_rename_test.go b/vfs/vfscache/local_rename_test.go
+new file mode 100644
+index 0000000..524eee1
+--- /dev/null
++++ b/vfs/vfscache/local_rename_test.go
+@@ -0,0 +1,39 @@
++package vfscache
++
++import (
++	"context"
++	"errors"
++	"os"
++	"testing"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/stretchr/testify/require"
++)
++
++func TestPendingRenameBeforeDriveAcknowledgment(t *testing.T) {
++	_, c := newSafetyCache(t)
++	c.opt.SafeWriteback = true
++	c.writeback.SetPaused(true)
++	c.opt.WriteBack = 1 << 50
++	f := &replayBackend{Fs: c.fremote, ids: map[string]string{}}
++	c.fremote = f
++	i := c.Item("042.tmp")
++	itemWrite(t, i, "reader page")
++	require.NoError(t, i.Close(nil))
++	yes, err := c.TryRenamePending("042.tmp", "042.webp", nil)
++	require.NoError(t, err)
++	require.True(t, yes)
++	_, err = os.Stat(c.toOSPath("042.tmp"))
++	require.ErrorIs(t, err, os.ErrNotExist)
++	p, err := os.ReadFile(c.toOSPath("042.webp"))
++	require.NoError(t, err)
++	require.Equal(t, "reader page", string(p))
++	_, err = f.NewObject(context.Background(), "042.webp")
++	require.True(t, errors.Is(err, fs.ErrorObjectNotFound))
++	recovered := newItem(c, "042.webp")
++	require.NoError(t, recovered.recoveryErr)
++	require.True(t, recovered.info.Dirty)
++	require.NoError(t, recovered.store(context.Background(), nil))
++	_, err = f.NewObject(context.Background(), "042.webp")
++	require.NoError(t, err)
++}
+diff --git a/vfs/vfscache/mutation_replay_test.go b/vfs/vfscache/mutation_replay_test.go
+new file mode 100644
+index 0000000..6538aa8
+--- /dev/null
++++ b/vfs/vfscache/mutation_replay_test.go
+@@ -0,0 +1,71 @@
++package vfscache
++
++import (
++	"github.com/stretchr/testify/require"
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestReplayLocalRenameBetweenFilesystemSteps(t *testing.T) {
++	const from, to = "first.tmp", "page.png"
++	for _, tc := range []struct {
++		name  string
++		moves int
++	}{{"intent only", 0}, {"data moved", 1}, {"metadata moved", 2}} {
++		t.Run(tc.name, func(t *testing.T) {
++			_, c := newSafetyCache(t)
++			c.opt.SafeWriteback = true
++			c.opt.WriteBack = 1 << 50
++			c.writeback.SetPaused(true)
++			i := c.Item(from)
++			itemWrite(t, i, "complete")
++			require.NoError(t, i.Close(nil))
++			m := localMutation{Source: from, Target: to}
++			dir := c.mutationDir()
++			require.NoError(t, os.MkdirAll(dir, 0700))
++			require.NoError(t, writeAtomicInfo(filepath.Join(dir, m.filename()), m))
++			paths := []func(string) string{c.toOSPath, c.toOSPathMeta}
++			for _, resolve := range paths[:tc.moves] {
++				require.NoError(t, os.Rename(resolve(from), resolve(to)))
++			}
++			require.NoError(t, c.recoverLocalMutations())
++			require.NoError(t, c.recoverLocalMutations())
++			_, err := os.Stat(c.toOSPath(from))
++			require.ErrorIs(t, err, os.ErrNotExist)
++			b, err := os.ReadFile(c.toOSPath(to))
++			require.NoError(t, err)
++			require.Equal(t, "complete", string(b))
++			newItem := newItem(c, to)
++			require.NoError(t, newItem.recoveryErr)
++			require.True(t, newItem.info.Dirty)
++		})
++	}
++}
++
++func TestRemoveOnlySealedNeverSubmittedBytes(t *testing.T) {
++	_, c := newSafetyCache(t)
++	c.opt.SafeWriteback = true
++	c.opt.WriteBack = 1 << 50
++	c.writeback.SetPaused(true)
++	i := c.Item("page")
++	itemWrite(t, i, "archive input")
++	require.False(t, c.CanRemovePending("page"))
++	require.NoError(t, i.Close(nil))
++	require.True(t, c.CanRemovePending("page"))
++	i.mu.Lock()
++	i.info.CommitID = "possibly on Drive"
++	i.mu.Unlock()
++	ok, err := c.TryRemovePending("page")
++	require.NoError(t, err)
++	require.False(t, ok)
++	i.mu.Lock()
++	i.info.CommitID = ""
++	i.mu.Unlock()
++	ok, err = c.TryRemovePending("page")
++	require.NoError(t, err)
++	require.True(t, ok)
++	require.False(t, c.Protected("page"))
++	_, err = os.Stat(c.toOSPath("page"))
++	require.ErrorIs(t, err, os.ErrNotExist)
++}
+diff --git a/vfs/vfscache/pending_empty_test.go b/vfs/vfscache/pending_empty_test.go
+index 0b8436e..540ff70 100644
+--- a/vfs/vfscache/pending_empty_test.go
++++ b/vfs/vfscache/pending_empty_test.go
+@@ -123,7 +123,7 @@ func TestFirstWriteDuringEmptyUpload(t *testing.T) {
+ 	}
+ }
+ 
+-func TestPendingNonemptyUploadStillBlocksEdits(t *testing.T) {
++func TestLegacyPendingNonemptyUploadStillBlocksEdits(t *testing.T) {
+ 	_, c := newSafetyCache(t)
+ 	c.opt.SafeWriteback = true
+ 	c.opt.WriteBack = 1 << 50
+@@ -135,6 +135,8 @@ func TestPendingNonemptyUploadStillBlocksEdits(t *testing.T) {
+ 	itemWrite(t, item, "original")
+ 	require.NoError(t, item.Close(nil))
+ 	require.Error(t, item.store(context.Background(), nil))
++	item.info.Submitted = nil // older releases did not persist a submitted checksum
++	require.NoError(t, item._save())
+ 	recovered := newItem(c, name)
+ 	require.NoError(t, recovered.Open(nil))
+ 	n, err := recovered.WriteAt([]byte("modified"), 0)
+diff --git a/vfs/vfscache/pending_generation.go b/vfs/vfscache/pending_generation.go
+new file mode 100644
+index 0000000..cfa2f2b
+--- /dev/null
++++ b/vfs/vfscache/pending_generation.go
+@@ -0,0 +1,118 @@
++package vfscache
++
++import (
++	"context"
++	"errors"
++	"slices"
++
++	"github.com/rclone/rclone/fs"
++)
++
++// This identifies the exact bytes of an earlier, unacknowledged media request.
++// Older caches without this evidence keep their conservative rewrite behavior.
++type submittedGeneration struct {
++	Size int64
++	MD5  string
++}
++
++func (info *Info) canSupersede() bool {
++	return info.RenameFrom == "" && !info.FillEmpty && !info.Conflict && info.PendingEmpty == nil &&
++		(info.Issue == "" || info.Issue == "network-or-verification") &&
++		(info.Submitted != nil || len(info.Previous) > 0)
++}
++
++func (info *Info) supersede() {
++	if info.Submitted != nil && !slices.Contains(info.Previous, *info.Submitted) {
++		info.Previous = append(info.Previous, *info.Submitted)
++	}
++	info.Submitted = nil
++	info.Issue = ""
++}
++
++// Persist the identity of the bytes before sending media, so a later writer can
++// distinguish our own accepted upload from a separate edit after restart.
++func (item *Item) recordSubmission(size int64, sum string) error {
++	item.mu.Lock()
++	defer item.mu.Unlock()
++	sent := submittedGeneration{Size: size, MD5: sum}
++	if item.info.Submitted != nil && sent == *item.info.Submitted {
++		return nil
++	}
++	previous := item.info.Submitted
++	item.info.Submitted = &sent
++	err := item._save()
++	if err != nil {
++		item.info.Submitted = previous
++	}
++	return err
++}
++
++// Reconcile a late acknowledgment before sending the next generation. When an
++// old create never arrived, both generations compete for the same reserved ID.
++// When our previous bytes did arrive, resume using their actual fingerprint.
++// Any other bytes continue through the ordinary external-conflict rules.
++func (item *Item) settleGeneration(ctx context.Context, backend safeBackend, name string, payload fs.Object, sum string) (fs.Object, error) {
++	item.mu.Lock()
++	id, base, prior := item.info.CommitID, item.info.BaseID, item.info.Previous
++	item.mu.Unlock()
++	if len(prior) == 0 {
++		return nil, nil
++	}
++	newCreate := id != ""
++	if !newCreate {
++		id = base
++	}
++	if id == "" {
++		return nil, errors.New("missing ID for pending generation")
++	}
++	obj, err := backend.SafeByID(ctx, id, name)
++	if errors.Is(err, fs.ErrorObjectNotFound) && newCreate {
++		current, lookupErr := item.c.fremote.NewObject(ctx, name)
++		if lookupErr != nil && !errors.Is(lookupErr, fs.ErrorObjectNotFound) {
++			return nil, lookupErr
++		}
++		if current == nil {
++			if err = item.recordSubmission(payload.Size(), sum); err != nil {
++				return nil, err
++			}
++			obj, err = backend.SafeCreate(ctx, id, name, payload)
++		} else {
++			// Another object occupies the name. The ordinary commit path saves
++			// the new bytes separately, without adopting that object's identity.
++			obj = nil
++		}
++	}
++	if err != nil && !errors.Is(err, fs.ErrorObjectNotFound) {
++		return nil, err
++	}
++	var observedFingerprint string
++	if obj != nil {
++		if err = backend.SafeCheckName(ctx, id, name); err != nil {
++			return nil, err
++		}
++		if matchingPayload(ctx, obj, payload.Size(), sum) {
++			return obj, nil
++		}
++		for _, sent := range prior {
++			if matchingPayload(ctx, obj, sent.Size, sent.MD5) {
++				observedFingerprint = fs.Fingerprint(ctx, obj, false)
++				break
++			}
++		}
++	}
++	item.mu.Lock()
++	defer item.mu.Unlock()
++	original := item.info
++	if observedFingerprint != "" {
++		item.info.BaseID = id
++		item.info.Fingerprint = observedFingerprint
++	}
++	item.info.CommitID = ""
++	item.info.Submitted = nil
++	item.info.Previous = nil
++	err = item._save()
++	if err != nil {
++		item.info = original
++	}
++	return nil, err
++}
+diff --git a/vfs/vfscache/resumed_rename_test.go b/vfs/vfscache/resumed_rename_test.go
+new file mode 100644
+index 0000000..9cc3cb0
+--- /dev/null
++++ b/vfs/vfscache/resumed_rename_test.go
+@@ -0,0 +1,58 @@
++package vfscache
++
++import (
++	"context"
++	"github.com/rclone/rclone/fs"
++	"github.com/stretchr/testify/require"
++	"testing"
++	"time"
++)
++
++type resumedPageFixture struct{ *generationFixture }
++
++func (*resumedPageFixture) HasConditionalRenameProof(context.Context) bool { return true }
++func (f *resumedPageFixture) SafeRetargetCreate(ctx context.Context, id, from, to string, payload fs.Object) (fs.Object, error) {
++	src, err := f.Fs.NewObject(ctx, from)
++	if err != nil {
++		return nil, err
++	}
++	dest, err := f.Fs.Features().Move(ctx, src, to)
++	if err != nil {
++		return nil, err
++	}
++	f.ids[id] = to
++	return replayObjectID{dest, id}, nil
++}
++func (f *resumedPageFixture) SafeMoveVerified(ctx context.Context, id, from, to string, payload fs.Object) (fs.Object, error) {
++	return f.SafeRetargetCreate(ctx, id, from, to, payload)
++}
++
++func TestResumedPageRenamesWhileMediaIsDelayed(t *testing.T) {
++	ctx := context.Background()
++	r, c := newSafetyCache(t)
++	c.opt.SafeWriteback = true
++	c.opt.WriteBack = 1 << 50
++	c.writeback.SetPaused(true)
++	const from, to = "001.tmp", "001.png"
++	f := &resumedPageFixture{&generationFixture{&emptyCommitFixture{replayBackend: &replayBackend{Fs: c.fremote, ids: map[string]string{"base": from}}}}}
++	c.fremote = f
++	r.WriteObject(ctx, from, "first", time.Now())
++	original, err := f.NewObject(ctx, from)
++	require.NoError(t, err)
++	i := c.Item(from)
++	require.NoError(t, i.Open(original))
++	_, err = i.WriteAt([]byte(" remaining"), 5)
++	require.NoError(t, err)
++	require.NoError(t, i.Close(nil))
++	ok, err := c.TryRenamePending(from, to, nil)
++	require.NoError(t, err)
++	require.True(t, ok, "closed resumed page waited for its Drive write")
++	checkObject(t, r, from, "first")
++	recovered := newItem(c, to)
++	require.NoError(t, recovered.recoveryErr)
++	require.True(t, recovered.info.Dirty)
++	require.NoError(t, recovered.store(ctx, nil))
++	checkObject(t, r, to, "first remaining")
++	_, err = f.NewObject(ctx, from)
++	require.ErrorIs(t, err, fs.ErrorObjectNotFound)
++}
+diff --git a/vfs/vfscache/safe_control.go b/vfs/vfscache/safe_control.go
+index 3b9234b..606aa4d 100644
+--- a/vfs/vfscache/safe_control.go
++++ b/vfs/vfscache/safe_control.go
+@@ -44,9 +44,24 @@ func (c *Cache) Entries() []EntryState {
+ 	return out
+ }
+ 
++// PendingRenameSourceUnder reports remote source names still needed by the
++// uploader, including names removed from the reader's virtual directory.
++func (c *Cache) PendingRenameSourceUnder(name string) bool {
++	found := false
++	c.renameSources.Range(func(key, value any) bool {
++		from := key.(string)
++		found = name == "" || name == from || strings.HasPrefix(from, name+"/")
++		return !found
++	})
++	return found
++}
++
+ func (c *Cache) Protected(name string) bool {
+ 	c.mu.Lock()
+ 	defer c.mu.Unlock()
++	if c.PendingRenameSourceUnder(name) {
++		return true
++	}
+ 	for key, item := range c.item {
+ 		if name == "" || key == name || strings.HasPrefix(key, name+"/") {
+ 			item.mu.Lock()
+diff --git a/vfs/vfscache/safe_write.go b/vfs/vfscache/safe_write.go
+index 0a48065..1fdaf8d 100644
+--- a/vfs/vfscache/safe_write.go
++++ b/vfs/vfscache/safe_write.go
+@@ -90,6 +90,9 @@ func (item *Item) beginSafeEdit(preserveBase bool) error {
+ 	if item.recoveryErr != nil {
+ 		return item.recoveryErr
+ 	}
++	if item.info.RenameFrom != "" {
++		return errors.New("pending remote rename; wait before editing this file")
++	}
+ 	if item.info.Issue == "conflict-copy" {
+ 		return errSavedConflict
+ 	}
+@@ -121,13 +124,15 @@ func (item *Item) beginSafeEdit(preserveBase bool) error {
+ 	if !item.modified && item.info.Dirty {
+ 		// Removing a running upload joins it. Recheck the journal afterwards: the
+ 		// uploader can reserve a Drive ID even while cancellation is arriving.
+-		if item.info.CommitID != "" && !item.info.initialEmptyCreate() {
++		if item.info.CommitID != "" && !item.info.initialEmptyCreate() && !item.info.canSupersede() {
+ 			return errors.New("commit acknowledgment outstanding; retry before editing")
+ 		}
+ 		item.mu.Unlock()
+ 		item.c.writeback.Remove(item.writeBackID)
+ 		item.mu.Lock()
+-		if item.info.Dirty && item.info.CommitID != "" {
++		if item.info.Dirty && item.info.canSupersede() && !item.info.initialEmptyCreate() {
++			item.info.supersede()
++		} else if item.info.Dirty && item.info.CommitID != "" {
+ 			if !item.info.initialEmptyCreate() {
+ 				return errors.New("commit acknowledgment outstanding; retry before editing")
+ 			}
+@@ -181,6 +186,7 @@ type safeBackend interface {
+ }
+ 
+ var errSavedConflict = errors.New("conflict copy verified; original preserved")
++var errPriorRename = errors.New("waiting for previous rename of this path")
+ 
+ func conflictName(name, id string) string {
+ 	digest := sha256.Sum256([]byte(id))
+@@ -205,7 +211,7 @@ func (item *Item) safeCommit(ctx context.Context, payload fs.Object) (result fs.
+ 	defer release()
+ 	payload = observedUpload{Object: payload, item: item}
+ 	defer func() {
+-		if resultErr == nil || errors.Is(resultErr, errSavedConflict) || errors.Is(resultErr, context.Canceled) {
++		if resultErr == nil || errors.Is(resultErr, errPriorRename) || errors.Is(resultErr, errSavedConflict) || errors.Is(resultErr, context.Canceled) {
+ 			return
+ 		}
+ 		item.mu.Lock()
+@@ -265,8 +271,8 @@ func (item *Item) safeCommit(ctx context.Context, payload fs.Object) (result fs.
+ 		return nil, errors.New("verified write-back unavailable for backend")
+ 	}
+ 	item.mu.Lock()
+-	base, id, name, fingerprint, conflict, issue, fillEmpty := item.info.BaseID, item.info.CommitID, item.name, item.info.Fingerprint, item.info.Conflict, item.info.Issue, item.info.FillEmpty
+-	pendingEmpty := item.info.PendingEmpty
++	name, from, moveID, finish := item.name, item.info.RenameFrom, item.info.MoveID, item.info.FinishSource
++	candidateID := item.info.CommitID
+ 	item.mu.Unlock()
+ 	sum, err := payload.Hash(ctx, hash.MD5)
+ 	if err != nil {
+@@ -275,8 +281,72 @@ func (item *Item) safeCommit(ctx context.Context, payload fs.Object) (result fs.
+ 	if sum == "" {
+ 		return nil, errors.New("local checksum unavailable")
+ 	}
+-	verify := func(o fs.Object) bool { return matchingPayload(ctx, o, payload.Size(), sum) }
++	if owner, exists := item.c.renameSources.Load(name); exists && owner != item {
++		// The reader may reuse a temporary name immediately. Defer its new
++		// upload until the former object's verified move has finished.
++		return nil, errPriorRename
++	}
++	if from == "" {
++		return item.commitAt(ctx, backend, name, payload, sum)
++	}
++	var o fs.Object
++	if finish {
++		mover, ok := item.c.fremote.(verifiedMoveBackend)
++		if !ok {
++			return nil, errors.New("cannot replay a verified Drive rename")
++		}
++		if moveID == "" {
++			o, err = item.commitAt(ctx, backend, from, payload, sum)
++			if err != nil {
++				return nil, err
++			}
++			id, ok := o.(fs.IDer)
++			if !ok || id.ID() == "" {
++				return nil, errors.New("source upload produced no Drive identity")
++			}
++			moveID = id.ID()
++			item.mu.Lock()
++			item.info.MoveID = moveID
++			err = item._save()
++			if err != nil {
++				item.info.MoveID = ""
++			}
++			item.mu.Unlock()
++			if err != nil {
++				return nil, err
++			}
++		}
++		o, err = mover.SafeMoveVerified(ctx, moveID, from, name, payload)
++	} else {
++		mover, ok := item.c.fremote.(retargetBackend)
++		if !ok || candidateID == "" {
++			return nil, errors.New("cannot replay reserved Drive rename")
++		}
++		moveID = candidateID
++		o, err = mover.SafeRetargetCreate(ctx, moveID, from, name, payload)
++	}
++	if err != nil {
++		return nil, err
++	}
++	if !matchingPayload(ctx, o, payload.Size(), sum) {
++		return nil, errors.New("retargeted upload checksum differs")
++	}
++	if err = backend.SafeCheckName(ctx, moveID, name); err != nil {
++		return nil, err
++	}
++	return o, nil
++}
++
++type verifiedMoveBackend interface {
++	SafeMoveVerified(context.Context, string, string, string, fs.Object) (fs.Object, error)
++}
+ 
++func (item *Item) commitAt(ctx context.Context, backend safeBackend, name string, payload fs.Object, sum string) (fs.Object, error) {
++	item.mu.Lock()
++	base, id, fingerprint, conflict, issue, fillEmpty := item.info.BaseID, item.info.CommitID, item.info.Fingerprint, item.info.Conflict, item.info.Issue, item.info.FillEmpty
++	pendingEmpty := item.info.PendingEmpty
++	item.mu.Unlock()
++	verify := func(o fs.Object) bool { return matchingPayload(ctx, o, payload.Size(), sum) }
+ 	if issue == "conflict-copy" {
+ 		// Reconciliation is read-only. An independent client can put the intended
+ 		// bytes at the canonical path, keeping the sibling and local copy intact.
+@@ -304,6 +374,12 @@ func (item *Item) safeCommit(ctx context.Context, payload fs.Object) (result fs.
+ 		}
+ 		return fresh, nil
+ 	}
++	if o, err := item.settleGeneration(ctx, backend, name, payload, sum); err != nil || o != nil {
++		return o, err
++	}
++	item.mu.Lock()
++	base, id, fingerprint = item.info.BaseID, item.info.CommitID, item.info.Fingerprint
++	item.mu.Unlock()
+ 	if id == "" {
+ 		current, err := item.c.fremote.NewObject(ctx, name)
+ 		if err != nil && !errors.Is(err, fs.ErrorObjectNotFound) {
+@@ -356,6 +432,9 @@ func (item *Item) safeCommit(ctx context.Context, payload fs.Object) (result fs.
+ 				if err := backend.SafeCheckName(ctx, base, name); err != nil {
+ 					return nil, err
+ 				}
++				if err = item.recordSubmission(payload.Size(), sum); err != nil {
++					return nil, err
++				}
+ 				updated, supported, err := backend.SafeReplace(ctx, base, name, payload, fingerprint)
+ 				if err != nil {
+ 					return nil, err
+@@ -386,6 +465,12 @@ func (item *Item) safeCommit(ctx context.Context, payload fs.Object) (result fs.
+ 			return nil, err
+ 		}
+ 		item.mu.Lock()
++		item.info.Submitted = nil
++		if !conflict && base == "" && payload.Size() > 0 {
++			// Reserve the identity and its first candidate bytes together. A
++			// slow by-ID lookup can overlap a subsequent reader save.
++			item.info.Submitted = &submittedGeneration{Size: payload.Size(), MD5: sum}
++		}
+ 		item.info.CommitID, item.info.Conflict, item.info.FillEmpty = id, conflict, fillEmpty
+ 		item.info.BaseID, item.info.Fingerprint, item.info.PendingEmpty = base, fingerprint, nil
+ 		err = item._save()
+@@ -398,6 +483,7 @@ func (item *Item) safeCommit(ctx context.Context, payload fs.Object) (result fs.
+ 	if conflict {
+ 		target = conflictName(name, id)
+ 	}
++	var err error
+ 	var remote fs.Object
+ 	if fillEmpty {
+ 		remote, conflict, err = backend.SafePromote(ctx, base, id, name, target, fingerprint, payload)
+@@ -407,6 +493,11 @@ func (item *Item) safeCommit(ctx context.Context, payload fs.Object) (result fs.
+ 	} else {
+ 		remote, err = backend.SafeByID(ctx, id, target)
+ 		if errors.Is(err, fs.ErrorObjectNotFound) {
++			if !conflict && base == "" && payload.Size() != 0 {
++				if err = item.recordSubmission(payload.Size(), sum); err != nil {
++					return nil, err
++				}
++			}
+ 			remote, err = backend.SafeCreate(ctx, id, target, payload)
+ 		}
+ 	}
+diff --git a/vfs/vfscache/writeback/writeback.go b/vfs/vfscache/writeback/writeback.go
+index 2f69684..7ccaa73 100644
+--- a/vfs/vfscache/writeback/writeback.go
++++ b/vfs/vfscache/writeback/writeback.go
+@@ -320,6 +320,21 @@ func (wb *WriteBack) Remove(id Handle) (found bool) {
+ 	return wb._remove(id)
+ }
+ 
++// Take cancels and joins a queued transfer and returns its original store
++// callback. The owner can redirect the same generation without losing the VFS
++// callback, or put it back at its old name if it is no longer eligible.
++func (wb *WriteBack) Take(id Handle) (PutFn, bool) {
++	wb.mu.Lock()
++	defer wb.mu.Unlock()
++	entry := wb.lookup[id]
++	if entry == nil {
++		return nil, false
++	}
++	put := entry.putFn
++	wb._remove(id)
++	return put, true
++}
++
+ // Rename should be called when a file might be uploading and it gains
+ // a new name. This will cancel the upload and put it back in the
+ // queue.

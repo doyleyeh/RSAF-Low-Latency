@@ -172,8 +172,10 @@ func TestRecoveryOnlySchedulesSealedUploads(t *testing.T) {
 	recoveryPair(t, dir, "retry/page", "held", vfscache.Info{Dirty: true, Size: 4})
 	recoveryPair(t, dir, "conflict/page", "held", vfscache.Info{Dirty: true, Size: 4, Issue: "conflict-copy"})
 	recoveryPair(t, dir, "duplicate/page", "held", vfscache.Info{Dirty: true, Size: 4, Issue: "duplicate-name"})
+	recoveryPair(t, dir, "preserved/page", "held", vfscache.Info{Dirty: true, Size: 4, Issue: "preserved-source"})
+	recoveryPair(t, dir, "changed/page", "held", vfscache.Info{Dirty: true, Size: 4, Issue: "source-changed"})
 	require.JSONEq(t, `["retry"]`, RbPerformanceRecoveryRemotes())
-	require.JSONEq(t, `["conflict","duplicate","retry"]`, RbPerformanceManualRetryRemotes())
+	require.JSONEq(t, `["changed","conflict","duplicate","preserved","retry"]`, RbPerformanceManualRetryRemotes())
 }
 
 func TestInterruptedDiscardRestart(t *testing.T) {

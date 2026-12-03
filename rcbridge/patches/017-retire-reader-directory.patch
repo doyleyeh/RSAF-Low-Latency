@@ -1,0 +1,504 @@
+diff --git a/backend/drive/reader_retire_dir.go b/backend/drive/reader_retire_dir.go
+new file mode 100644
+index 0000000..997d739
+--- /dev/null
++++ b/backend/drive/reader_retire_dir.go
+@@ -0,0 +1,299 @@
++package drive
++
++import (
++	"context"
++	"encoding/hex"
++	"errors"
++	"fmt"
++	"path"
++	"sort"
++	"strconv"
++	"strings"
++
++	"github.com/rclone/rclone/fs"
++	driveapi "google.golang.org/api/drive/v3"
++)
++
++type readerCleanupReview string
++
++func (e readerCleanupReview) Error() string     { return string(e) }
++func (readerCleanupReview) SafetyIssue() string { return "reader-cleanup-needs-review" }
++
++const retiredDirectoryProperty = "rsafRetiredReaderDir"
++const retiredChildrenProperty = "rsafRetiredReaderChildren"
++
++func validReaderLeaf(name string) bool {
++	return name != "" && name != "." && name != ".." && path.Base(name) == name
++}
++
++// Inventory by physical parent ID without any user filters or MIME exclusions.
++// Doubles, shortcuts, Google documents, folders and incomplete pages all matter.
++func (f *Fs) readerChildren(ctx context.Context, parent, name string) ([]*driveapi.File, error) {
++	quote := func(s string) string { return strings.NewReplacer("\\", "\\\\", "'", "\\'").Replace(s) }
++	query := "'" + quote(parent) + "' in parents and trashed=false"
++	if name != "" {
++		query += " and name='" + quote(f.opt.Enc.FromStandardName(name)) + "'"
++	}
++	req := f.svc.Files.List().Q(query).Fields("nextPageToken,incompleteSearch,files(id,name,parents,mimeType,md5Checksum,version,trashed)").PageSize(1000).SupportsAllDrives(true).IncludeItemsFromAllDrives(true).Context(ctx)
++	if f.isTeamDrive {
++		req = req.Corpora("drive").DriveId(f.opt.TeamDriveID)
++	}
++	if key, ok := f.dirResourceKeys.Load(parent); ok {
++		req.Header().Set("X-Goog-Drive-Resource-Keys", parent+"/"+key.(string))
++	}
++	var result []*driveapi.File
++	tokens := map[string]bool{}
++	for {
++		page, err := req.Do()
++		if err != nil {
++			return nil, err
++		}
++		if page.IncompleteSearch {
++			return nil, errors.New("Drive returned an incomplete reader folder listing")
++		}
++		for _, child := range page.Files {
++			if child == nil || child.Id == "" || child.Trashed || len(child.Parents) != 1 || child.Parents[0] != parent {
++				return nil, readerCleanupReview("inconsistent child in reader folder listing")
++			}
++			result = append(result, child)
++		}
++		if page.NextPageToken == "" {
++			return result, nil
++		}
++		if tokens[page.NextPageToken] {
++			return nil, errors.New("Drive repeated a reader folder listing page")
++		}
++		tokens[page.NextPageToken] = true
++		req = req.PageToken(page.NextPageToken)
++	}
++}
++
++// Bypass the path cache for every component. A reused directory name cannot
++// substitute another ID for the reader's original source or its parent.
++func (f *Fs) freshReaderDir(ctx context.Context, name string) (string, error) {
++	id, err := f.dirCache.FindDir(ctx, "", false)
++	if err != nil {
++		return "", err
++	}
++	id = actualID(id)
++	if id == "root" {
++		id, err = f.getRootID(ctx)
++		if err != nil {
++			return "", err
++		}
++	}
++	if name == "" || name == "." {
++		return id, nil
++	}
++	for _, part := range strings.Split(name, "/") {
++		if !validReaderLeaf(part) {
++			return "", readerCleanupReview("invalid reader directory path")
++		}
++		rows, err := f.readerChildren(ctx, id, part)
++		if err != nil {
++			return "", err
++		}
++		if len(rows) != 1 || rows[0].MimeType != driveFolderType || rows[0].Name != f.opt.Enc.FromStandardName(part) {
++			return "", readerCleanupReview("reader directory path changed or is ambiguous")
++		}
++		id = rows[0].Id
++	}
++	return id, nil
++}
++func (f *Fs) readerInventory(ctx context.Context, dir string, expected, ids map[string]string, revisions map[string]int64) (string, error) {
++	rows, err := f.readerChildren(ctx, dir, "")
++	if err != nil {
++		return "", err
++	}
++	if len(rows) != len(expected) {
++		return "", nil
++	}
++	seen := map[string]bool{}
++	identities := make([]string, 0, len(rows))
++	for _, v := range rows {
++		name := f.opt.Enc.ToStandardName(v.Name)
++		digest, ok := expected[name]
++		if !ok || seen[name] || (ids != nil && ids[name] != v.Id) || (revisions != nil && revisions[name] != v.Version) || v.MimeType == driveFolderType || v.MimeType == shortcutMimeType || strings.HasPrefix(v.MimeType, "application/vnd.google-apps.") || v.Md5Checksum == "" || !strings.EqualFold(v.Md5Checksum, digest) {
++			return "", nil
++		}
++		seen[name] = true
++		identities = append(identities, name+"\x00"+v.Id+"\x00"+strconv.FormatInt(v.Version, 10)+"\x00"+strings.ToLower(digest))
++	}
++	sort.Strings(identities)
++	return digestString(strings.Join(identities, "\x00")), nil
++}
++func (f *Fs) moveReaderDir(ctx context.Context, v *driveapi.File, toParent, toName, marker, children string) (*driveapi.File, error) {
++	tag := strongValidator(v)
++	if tag == "" || v.Version <= 0 || len(v.Parents) != 1 {
++		return nil, readerCleanupReview("reader directory lacks an immutable revision validator")
++	}
++	change := &driveapi.File{Name: f.opt.Enc.FromStandardName(toName), ModifiedTime: v.ModifiedTime, AppProperties: map[string]string{retiredDirectoryProperty: marker, retiredChildrenProperty: children}}
++	call := f.svc.Files.Update(v.Id, change).AddParents(toParent).RemoveParents(v.Parents[0]).Fields(reservationFields).SupportsAllDrives(true).Context(ctx)
++	call.Header().Set("If-Match", tag)
++	result, err := call.Do()
++	if staleBackupWrite(err) {
++		return nil, readerCleanupReview("reader directory changed during its conditional move")
++	}
++	return result, err
++}
++
++// RetireReaderDir parks the original sealed directory by ID and preserves all
++// descendants. A concurrent insertion can survive even when Drive leaves its
++// parent's version unchanged. Reinventory both before and after the move.
++func (f *Fs) RetireReaderDir(ctx context.Context, name, directoryID string, expected, ids map[string]string, revisions map[string]int64) error {
++	leaf := path.Base(name)
++	if name == "" || path.Clean(name) != name || strings.HasPrefix(name, "/") || strings.HasPrefix(name, readerRecoveryDir+"/") ||
++		!validReaderLeaf(leaf) || !strings.HasSuffix(leaf, "_tmp") || directoryID == "" || strings.ContainsAny(directoryID, "/\\\x00") || isShortcutID(directoryID) || expected == nil {
++		return readerCleanupReview("invalid reader temporary directory receipt")
++	}
++	if (ids != nil && len(ids) != len(expected)) || (revisions != nil && len(revisions) != len(expected)) {
++		return readerCleanupReview("incomplete expected reader child identity inventory")
++	}
++	for n, sum := range expected {
++		b, err := hex.DecodeString(sum)
++		if !validReaderLeaf(n) || err != nil || len(b) != 16 || (ids != nil && ids[n] == "") || (revisions != nil && revisions[n] <= 0) {
++			return readerCleanupReview("invalid expected reader child checksum")
++		}
++	}
++	parentPath := path.Dir(name)
++	parent, err := f.freshReaderDir(ctx, parentPath)
++	if err != nil {
++		return err
++	}
++	original, err := f.reservationInfo(ctx, directoryID)
++	if errors.Is(err, fs.ErrorObjectNotFound) {
++		return readerCleanupReview("original reader directory identity no longer exists")
++	}
++	if err != nil {
++		return err
++	}
++	if original.Trashed || original.MimeType != driveFolderType {
++		return readerCleanupReview("original reader directory changed type or was moved to trash")
++	}
++	folder, err := f.recoveryFolder(ctx)
++	if err != nil {
++		return err
++	}
++	if folder == "" || folder == parent || folder == directoryID {
++		return readerCleanupReview("cannot verify the reader recovery directory")
++	}
++	backup := "directory-" + directoryID + "-" + leaf
++	marker := digestString(directoryID + "\x00" + parent + "\x00" + leaf)
++	parked := func(v *driveapi.File) bool {
++		return matchesCommitLocation(v, directoryID, f.opt.Enc.FromStandardName(backup), folder) && v.MimeType == driveFolderType && v.AppProperties[retiredDirectoryProperty] == marker && len(v.AppProperties[retiredChildrenProperty]) == 64
++	}
++	owned := func(rows []*driveapi.File, id string) bool { return len(rows) == 1 && rows[0].Id == id }
++	source, err := f.readerChildren(ctx, parent, leaf)
++	if err != nil {
++		return err
++	}
++	backups, err := f.readerChildren(ctx, folder, backup)
++	if err != nil {
++		return err
++	}
++	if !parked(original) {
++		if !matchesCommitLocation(original, directoryID, f.opt.Enc.FromStandardName(leaf), parent) || !owned(source, directoryID) || len(backups) != 0 {
++			return readerCleanupReview("original reader directory or its recovery name has changed")
++		}
++		matches, err := f.readerInventory(ctx, directoryID, expected, ids, revisions)
++		if err != nil {
++			return err
++		}
++		if matches == "" {
++			return readerCleanupReview("reader directory contents have changed")
++		}
++		ok, err := f.readerMetadataGuard(ctx, guardParents, true)
++		if err != nil {
++			return err
++		}
++		if !ok {
++			return readerCleanupReview("Drive cannot verify a conditional reader directory move")
++		}
++		// A moved/recreated ancestor must not redirect the operation.
++		now, err := f.freshReaderDir(ctx, parentPath)
++		if err != nil {
++			return err
++		}
++		if now != parent {
++			return readerCleanupReview("reader source parent changed")
++		}
++		original, err = f.moveReaderDir(ctx, original, folder, backup, marker, matches)
++		if err != nil {
++			return err
++		}
++		f.dirCache.FlushDir(name)
++	}
++	if !parked(original) {
++		return readerCleanupReview("Drive could not verify the parked reader directory")
++	}
++	current, err := f.reservationInfo(ctx, directoryID)
++	if err != nil {
++		return err
++	}
++	recoveryNow, err := f.freshReaderDir(ctx, readerRecoveryDir)
++	if err != nil {
++		return err
++	}
++	if recoveryNow != folder {
++		return readerCleanupReview("recovery directory was moved or replaced; original contents preserved")
++	}
++	if !parked(current) {
++		return readerCleanupReview("parked reader directory changed location")
++	}
++	backups, err = f.readerChildren(ctx, folder, backup)
++	if err != nil {
++		return err
++	}
++	source, err = f.readerChildren(ctx, parent, leaf)
++	if err != nil {
++		return err
++	}
++	correct, err := f.readerInventory(ctx, directoryID, expected, ids, revisions)
++	if err != nil {
++		return err
++	}
++	parentNow, err := f.freshReaderDir(ctx, parentPath)
++	if err != nil {
++		return err
++	}
++	if parentNow != parent {
++		return readerCleanupReview("original reader parent changed; folder retained in recovery")
++	}
++	if correct != "" && correct == current.AppProperties[retiredChildrenProperty] && owned(backups, directoryID) && len(source) == 0 {
++		f.dirCache.FlushDir(name)
++		return nil
++	}
++	if len(source) != 0 || !owned(backups, directoryID) {
++		return readerCleanupReview("reader directory preserved in recovery; an occupied name prevents safe restoration")
++	}
++	now, err := f.freshReaderDir(ctx, parentPath)
++	if err != nil {
++		return err
++	}
++	if now != parent {
++		return readerCleanupReview("reader directory preserved in recovery; original parent changed")
++	}
++	ok, err := f.readerMetadataGuard(ctx, guardParents, true)
++	if err != nil {
++		return err
++	}
++	if !ok {
++		return readerCleanupReview("reader directory preserved in recovery; conditional restoration unavailable")
++	}
++	restored, err := f.moveReaderDir(ctx, current, parent, leaf, marker, current.AppProperties[retiredChildrenProperty])
++	if err != nil {
++		return err
++	}
++	if !matchesCommitLocation(restored, directoryID, f.opt.Enc.FromStandardName(leaf), parent) {
++		return readerCleanupReview("reader directory preserved; cannot verify its restored location")
++	}
++	source, err = f.readerChildren(ctx, parent, leaf)
++	if err != nil {
++		return err
++	}
++	if !owned(source, directoryID) {
++		return readerCleanupReview("reader directory restored but its name has competing occupants")
++	}
++	f.dirCache.FlushDir(name)
++	return readerCleanupReview(fmt.Sprintf("restored %s because its contents changed while it was being retired", leaf))
++}
+diff --git a/backend/drive/reader_retire_dir_test.go b/backend/drive/reader_retire_dir_test.go
+new file mode 100644
+index 0000000..3f93bf0
+--- /dev/null
++++ b/backend/drive/reader_retire_dir_test.go
+@@ -0,0 +1,193 @@
++package drive
++
++import (
++	"context"
++	"crypto/md5"
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"path"
++	"strings"
++	"sync"
++	"testing"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/lib/dircache"
++	"github.com/stretchr/testify/require"
++	driveapi "google.golang.org/api/drive/v3"
++)
++
++func TestRetireReaderDirectoryWithoutTrashingChildren(t *testing.T) {
++	for _, scenario := range []string{"park", "lost acknowledgment", "missing guard", "child before move", "child during move", "same bytes different child ID", "captured ID already replaced", "captured revision already replaced", "same-byte new revision while moving", "child and new source occupant", "source renamed before move", "source renamed during move", "incomplete inventory", "backup name occupied"} {
++		t.Run(scenario, func(t *testing.T) {
++			const root, book, dir, recovery = "root-id", "book-id", "tmp-id", "recovery-id"
++			entry := func(id, name, parent, mime string) *driveapi.File {
++				return &driveapi.File{Id: id, Name: name, Parents: []string{parent}, MimeType: mime, Version: 5, ModifiedTime: "2025-12-02T00:00:00Z", AppProperties: map[string]string{}}
++			}
++			group := entry(book, "Library", root, driveFolderType)
++			temp := entry(dir, "Chapter_tmp", book, driveFolderType)
++			backup := entry(recovery, readerRecoveryDir, root, driveFolderType)
++			backup.AppProperties[recoveryFolderProperty] = recovery
++			leaf := entry("page", "001.png", dir, "image/png")
++			leaf.Md5Checksum = fmt.Sprintf("%x", md5.Sum([]byte("complete")))
++			rows := map[string]*driveapi.File{book: group, dir: temp, recovery: backup, "page": leaf}
++			addChild := func() {
++				v := entry("incoming", "new.png", dir, "image/png")
++				v.Md5Checksum = fmt.Sprintf("%x", md5.Sum([]byte("independent")))
++				rows[v.Id] = v
++			}
++			if scenario == "child before move" {
++				addChild()
++			}
++			if scenario == "source renamed before move" {
++				temp.Name = "foreign_name"
++			}
++			if scenario == "backup name occupied" {
++				rows["foreign"] = entry("foreign", "directory-"+dir+"-Chapter_tmp", recovery, driveFolderType)
++			}
++			moves := 0
++			f := newPermissionTestFs(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				w.Header().Set("Content-Type", "application/json")
++				id := path.Base(r.URL.Path)
++				if id == "files" {
++					q := r.URL.Query().Get("q")
++					list := driveapi.FileList{}
++					if scenario == "incomplete inventory" && strings.Contains(q, "'"+dir+"' in parents") {
++						list.IncompleteSearch = true
++					}
++					for _, v := range rows {
++						if strings.Contains(q, "'"+v.Parents[0]+"' in parents") && (!strings.Contains(q, "name=") || strings.Contains(q, "name='"+v.Name+"'")) {
++							list.Files = append(list.Files, v)
++						}
++					}
++					json.NewEncoder(w).Encode(list)
++					return
++				}
++				v := rows[id]
++				if v == nil {
++					http.NotFound(w, r)
++					return
++				}
++				tag := func() string { return fmt.Sprintf("\"rev-%d\"", v.Version) }
++				if r.Method == http.MethodDelete {
++					t.Errorf("recursive or file deletion is forbidden")
++					http.Error(w, "unsafe", 400)
++					return
++				}
++				if r.Method == http.MethodPatch {
++					if id != dir {
++						t.Errorf("modified unrelated ID %s", id)
++						return
++					}
++					if moves == 0 && scenario == "source renamed during move" {
++						v.Name = "foreign_name"
++						v.Version++
++					}
++					if r.Header.Get("If-Match") != tag() {
++						http.Error(w, "stale", 412)
++						return
++					}
++					var update driveapi.File
++					require.NoError(t, json.NewDecoder(r.Body).Decode(&update))
++					if update.Trashed {
++						t.Errorf("trash is forbidden")
++						return
++					}
++					require.Equal(t, v.Parents[0], r.URL.Query().Get("removeParents"))
++					v.Name = update.Name
++					v.Parents = []string{r.URL.Query().Get("addParents")}
++					v.Version++
++					for k, val := range update.AppProperties {
++						v.AppProperties[k] = val
++					}
++					moves++
++					if moves == 1 && (scenario == "child during move" || scenario == "child and new source occupant") {
++						addChild()
++					}
++					if moves == 1 && scenario == "same-byte new revision while moving" {
++						leaf.Version++
++					}
++					if moves == 1 && scenario == "same bytes different child ID" {
++						replacement := *leaf
++						replacement.Id = "replacement"
++						delete(rows, "page")
++						rows["replacement"] = &replacement
++					}
++					if moves == 1 && scenario == "child and new source occupant" {
++						rows["claim"] = entry("claim", "Chapter_tmp", book, driveFolderType)
++					}
++					if moves == 1 && scenario == "lost acknowledgment" {
++						http.Error(w, "lost", 503)
++						return
++					}
++				}
++				w.Header().Set("ETag", tag())
++				json.NewEncoder(w).Encode(v)
++			}))
++			f.dirResourceKeys = new(sync.Map)
++			f.rootFolderID = root
++			f.dirCache = dircache.New("", root, f)
++			f.dirCache.Put("Library", book)
++			f.features = &fs.Features{}
++			f.opt.SkipGdocs = true
++			f.readerGuards[guardParents] = guardProven
++			if scenario == "missing guard" {
++				f.readerGuards[guardParents] = guardAbsent
++			}
++			run := func() error {
++				ids := map[string]string{"001.png": "page"}
++				rev := map[string]int64{"001.png": 5}
++				if scenario == "captured ID already replaced" {
++					ids["001.png"] = "foreign"
++				}
++				if scenario == "captured revision already replaced" {
++					rev["001.png"] = 4
++				}
++				return f.RetireReaderDir(context.Background(), "Library/Chapter_tmp", dir, map[string]string{"001.png": leaf.Md5Checksum}, ids, rev)
++			}
++			err := run()
++			switch scenario {
++			case "park", "lost acknowledgment":
++				if scenario == "lost acknowledgment" {
++					require.Error(t, err)
++					err = run()
++				}
++				require.NoError(t, err)
++				require.NoError(t, run())
++				require.Equal(t, 1, moves)
++				require.Equal(t, recovery, temp.Parents[0])
++			case "child during move", "same bytes different child ID", "same-byte new revision while moving":
++				require.Error(t, err)
++				require.Equal(t, 2, moves)
++				require.Equal(t, book, temp.Parents[0])
++				require.Equal(t, "Chapter_tmp", temp.Name)
++				if scenario == "child during move" {
++					require.Equal(t, dir, rows["incoming"].Parents[0])
++				} else if scenario == "same bytes different child ID" {
++					require.Equal(t, dir, rows["replacement"].Parents[0])
++				}
++			case "child and new source occupant":
++				require.Error(t, err)
++				require.Equal(t, 1, moves)
++				require.Equal(t, recovery, temp.Parents[0])
++				require.Equal(t, "Chapter_tmp", rows["claim"].Name)
++				require.Equal(t, dir, rows["incoming"].Parents[0])
++			default:
++				require.Error(t, err)
++				require.Zero(t, moves)
++				require.Equal(t, book, temp.Parents[0])
++				if strings.HasPrefix(scenario, "source renamed") {
++					require.Equal(t, "foreign_name", temp.Name)
++				}
++			}
++			if err != nil && scenario != "incomplete inventory" {
++				var issue interface{ SafetyIssue() string }
++				require.ErrorAs(t, err, &issue)
++				require.Equal(t, "reader-cleanup-needs-review", issue.SafetyIssue())
++			}
++			require.False(t, temp.Trashed)
++			require.False(t, leaf.Trashed)
++			require.Equal(t, dir, leaf.Parents[0])
++		})
++	}
++}

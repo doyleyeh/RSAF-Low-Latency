@@ -43,6 +43,9 @@
     <string name="performance_recovery_unavailable">Could not open the recovery data.</string>
     <string name="performance_recovery_saved">Recovery copy saved. The pending upload is still protected.</string>
     <string name="drive_replacement_test">Test safe file replacement</string>
+    <string name="reader_backup_add">Add reader folder for replacement backups</string>
+    <string name="reader_backup_hint">For selected folders, RSAF can move the previous file to .rsaf-recovery at the Drive connection root before publishing a verified replacement. Links and file-specific permissions stay with the old file. Anyone with access to the backup folder may see it.</string>
+    <string name="reader_backup_disable">Disable replacement backups for %1$s</string>
     <string name="drive_replacement_hint">Choose a disposable subfolder of this app’s Drive remote. The test creates a synthetic file and checks whether Drive rejects a competing edit.</string>
     <string name="drive_replacement_verified">Drive rejected the stale edit and preserved the newer bytes. Conditional replacement is enabled for this remote.</string>
     <string name="drive_replacement_wrong_provider">Choose a test subfolder in this app’s Google Drive remote.</string>

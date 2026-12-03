@@ -54,6 +54,7 @@ import com.chiller3.rsaf.rclone.PerformanceField
 import com.chiller3.rsaf.rclone.PerformanceOptions
 import com.chiller3.rsaf.rclone.PerformanceProfile
 import com.chiller3.rsaf.rclone.RemoteDocuments
+import com.chiller3.rsaf.rclone.ReaderBackupFolders
 import com.chiller3.rsaf.ui.AppScreen
 import com.chiller3.rsaf.ui.theme.AppTheme
 import kotlinx.coroutines.CancellationException
@@ -86,6 +87,7 @@ private fun PerformanceScreen(onBack: () -> Unit) {
     var prefetchEnabled by rememberSaveable { mutableStateOf(saved.prefetchEnabled) }
     var report by remember { mutableStateOf<Dashboard?>(null) }
     var busy by remember { mutableStateOf(false) }
+    var backupFolders by remember { mutableStateOf(ReaderBackupFolders.selected) }
     var pendingRecoveryId by rememberSaveable { mutableStateOf<String?>(null) }
     var recoveryFiles by remember { mutableStateOf<List<RecoveryFile>?>(null) }
     var discard by remember { mutableStateOf<DiscardSnapshot?>(null) }
@@ -123,6 +125,7 @@ private fun PerformanceScreen(onBack: () -> Unit) {
             try {
                 withContext(Dispatchers.IO) { action() }
                 saved = PerformanceController.options
+                backupFolders = ReaderBackupFolders.selected
                 message = resources.getString(success)
             } catch (e: CancellationException) {
                 throw e
@@ -199,6 +202,15 @@ private fun PerformanceScreen(onBack: () -> Unit) {
                     throw IOException(resources.getString(R.string.drive_replacement_unverified))
                 }
             }
+        }
+    }
+
+    val readerFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
+        if (tree != null) submit {
+            require(tree.authority == BuildConfig.DOCUMENTS_AUTHORITY) {
+                resources.getString(R.string.drive_replacement_wrong_provider)
+            }
+            RemoteDocuments.setReaderBackupFolder(android.provider.DocumentsContract.getTreeDocumentId(tree), true)
         }
     }
 
@@ -341,6 +353,15 @@ private fun PerformanceScreen(onBack: () -> Unit) {
                 Text(stringResource(R.string.drive_replacement_test))
             }
             Text(stringResource(R.string.drive_replacement_hint))
+            OutlinedButton(onClick = { readerFolder.launch(null) }, enabled = !busy) {
+                Text(stringResource(R.string.reader_backup_add))
+            }
+            Text(stringResource(R.string.reader_backup_hint))
+            for ((id, doc) in backupFolders.entries.sortedBy { it.value }) {
+                TextButton(enabled = !busy, onClick = {
+                    submit { RemoteDocuments.setReaderBackupFolder(id, false) }
+                }) { Text(stringResource(R.string.reader_backup_disable, doc)) }
+            }
             Text(stringResource(R.string.performance_profiles), style = MaterialTheme.typography.titleMedium)
             for (choice in PerformanceProfile.entries) {
                 FilterChip(selected = choice == profile, enabled = !busy, onClick = {

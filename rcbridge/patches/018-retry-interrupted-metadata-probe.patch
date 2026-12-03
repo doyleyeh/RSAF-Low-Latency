@@ -1,0 +1,252 @@
+diff --git a/backend/drive/reader_backup_test.go b/backend/drive/reader_backup_test.go
+index 30d8a76..36c93f2 100644
+--- a/backend/drive/reader_backup_test.go
++++ b/backend/drive/reader_backup_test.go
+@@ -20,7 +20,7 @@ import (
+ 
+ func TestGuardedReaderBackup(t *testing.T) {
+ 	for _, tc := range []string{"replace", "same bytes newer revision", "ignored guard", "ignored parent move guard", "missing validator", "foreign recovery folder",
+-		"edit during park", "occupant after park", "lose park response", "lose promote response"} {
++		"edit during park", "occupant after park", "lose park response", "lose promote response", "interrupted start", "interrupted verified", "interrupted then ignores stale", "all attempts interrupted"} {
+ 		t.Run(tc, func(t *testing.T) {
+ 			const name = "Gallery/.ehviewer"
+ 			const stagedLeaf = "pending-new-.ehviewer"
+@@ -40,6 +40,22 @@ func TestGuardedReaderBackup(t *testing.T) {
+ 			library := makeFile("library", "Gallery", "root-id", "")
+ 			library.MimeType = driveFolderType
+ 			rows := map[string]*driveapi.File{old.Id: old, newFile.Id: newFile, folder.Id: folder, library.Id: library}
++			if strings.HasPrefix(tc, "interrupted") || tc == "all attempts interrupted" {
++				prior := makeFile("old-control", ".rsaf-condition-rename-start", "recovery", "")
++				if tc == "interrupted verified" {
++					prior.Name = ".rsaf-condition-rename-verified"
++				}
++				prior.AppProperties[metadataProbeProperty] = prior.Id
++				rows[prior.Id] = prior
++				if tc == "all attempts interrupted" {
++					for i := 1; i < 3; i++ {
++						key := fmt.Sprintf("old-control-%d", i)
++						v := makeFile(key, fmt.Sprintf(".rsaf-condition-rename-retry%d-start", i), "recovery", "")
++						v.AppProperties[metadataProbeProperty] = key
++						rows[key] = v
++					}
++				}
++			}
+ 			injected := false
+ 			f := newPermissionTestFs(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 				w.Header().Set("Content-Type", "application/json")
+@@ -75,6 +91,11 @@ func TestGuardedReaderBackup(t *testing.T) {
+ 				}
+ 				tag := func() string { return fmt.Sprintf("\"v%d\"", row.Version) }
+ 				if r.Method == http.MethodPatch {
++					if strings.HasPrefix(id, "old-control") {
++						t.Errorf("wrote to an interrupted previous probe %s", id)
++						http.Error(w, "foreign operation", 400)
++						return
++					}
+ 					var change driveapi.File
+ 					if err := json.NewDecoder(r.Body).Decode(&change); err != nil {
+ 						http.Error(w, "bad JSON", 400)
+@@ -87,7 +108,7 @@ func TestGuardedReaderBackup(t *testing.T) {
+ 						row.Version++
+ 						row.Md5Checksum = fmt.Sprintf("%x", md5.Sum([]byte("v3")))
+ 					}
+-					ignores := tc == "ignored guard" || (tc == "ignored parent move guard" && r.URL.Query().Get("addParents") != "")
++					ignores := tc == "interrupted then ignores stale" || tc == "ignored guard" || (tc == "ignored parent move guard" && r.URL.Query().Get("addParents") != "")
+ 					if cond := r.Header.Get("If-Match"); !ignores && cond != "" && cond != tag() {
+ 						http.Error(w, "stale", 412)
+ 						return
+@@ -123,6 +144,23 @@ func TestGuardedReaderBackup(t *testing.T) {
+ 			f.features = &fs.Features{}
+ 			f.opt.SkipGdocs = true
+ 			ctx := context.Background()
++			if strings.HasPrefix(tc, "interrupted") || tc == "all attempts interrupted" {
++				before := len(rows)
++				want := tc == "interrupted start" || tc == "interrupted verified"
++				for round := 0; round < 2; round++ {
++					f.readerGuards = [2]guardOutcome{}
++					ok, err := f.readerMetadataGuard(ctx, guardName, true)
++					require.NoError(t, err)
++					require.Equal(t, want, ok)
++				}
++				if tc == "all attempts interrupted" {
++					require.Len(t, rows, before)
++				} else {
++					require.Len(t, rows, before+1)
++				}
++				require.Equal(t, int64(1), rows["old-control"].Version)
++				return
++			}
+ 			if tc == "replace" || tc == "ignored guard" || tc == "ignored parent move guard" {
+ 				ok, err := f.readerMetadataGuard(ctx, guardName, true)
+ 				require.NoError(t, err)
+diff --git a/backend/drive/reader_metadata_guard.go b/backend/drive/reader_metadata_guard.go
+index 4f2e241..0a8de45 100644
+--- a/backend/drive/reader_metadata_guard.go
++++ b/backend/drive/reader_metadata_guard.go
+@@ -8,6 +8,7 @@ import (
+ 	"strconv"
+ 	"strings"
+ 
++	"golang.org/x/sync/singleflight"
+ 	driveapi "google.golang.org/api/drive/v3"
+ 	"google.golang.org/api/googleapi"
+ )
+@@ -27,6 +28,9 @@ const (
+ 	guardProven
+ )
+ const guardPassedProperty = "rsafMetadataGuardV1"
++const maxReaderProbeAttempts = 3
++
++var readerProbeFlights singleflight.Group
+ 
+ // Prove the actual metadata operation using an empty control owned by this
+ // application. Neither user data nor a pending upload is ever the probe.
+@@ -44,6 +48,21 @@ func (f *Fs) readerMetadataGuard(ctx context.Context, shape readerGuardShape, al
+ 	if err != nil || folder == "" {
+ 		return false, err
+ 	}
++	key := strings.Join([]string{f.svc.BasePath, folder, f.rootFolderID, f.opt.TeamDriveID, strconv.Itoa(int(shape))}, "\x00")
++	result, err, _ := readerProbeFlights.Do(key, func() (any, error) { return f.calibrateReaderMetadata(ctx, shape, folder) })
++	if err != nil {
++		return false, err
++	}
++	guarded := result.(bool)
++	if guarded {
++		f.readerGuards[shape] = guardProven
++	} else {
++		f.readerGuards[shape] = guardAbsent
++	}
++	return guarded, nil
++}
++func (f *Fs) calibrateReaderMetadata(ctx context.Context, shape readerGuardShape, folder string) (bool, error) {
++	var err error
+ 	origDir, destDir := readerRecoveryDir, readerRecoveryDir
+ 	dest := folder
+ 	if shape == guardParents {
+@@ -57,40 +76,61 @@ func (f *Fs) readerMetadataGuard(ctx context.Context, shape readerGuardShape, al
+ 	if shape == guardParents {
+ 		kind = "move"
+ 	}
+-	leaf := ".rsaf-condition-" + kind + "-"
++	prefix := ".rsaf-condition-" + kind + "-"
+ 	cert := func(id string) string {
+ 		return digestString(strings.Join([]string{guardPassedProperty, f.svc.BasePath, f.rootFolderID, f.opt.TeamDriveID, folder, dest, kind, id}, "\x00"))
+ 	}
+-	lookup := func(dir, name string) ([]string, error) { return f.visibleNameIDs(ctx, path.Join(dir, leaf+name)) }
+-	proved, err := lookup(destDir, "verified")
+-	if err != nil {
+-		return false, err
+-	}
+-	if len(proved) > 0 {
+-		if len(proved) != 1 {
+-			return false, nil
++	var leaf string
++	for attempt := 0; attempt < maxReaderProbeAttempts; attempt++ {
++		candidate := prefix
++		if attempt > 0 {
++			candidate += "retry" + strconv.Itoa(attempt) + "-"
+ 		}
+-		v, err := f.reservationInfo(ctx, proved[0])
+-		if err != nil {
+-			return false, err
++		lookup := func(dir, state string) ([]string, error) {
++			return f.visibleNameIDs(ctx, path.Join(dir, candidate+state))
+ 		}
+-		if matchesCommitLocation(v, proved[0], leaf+"verified", dest) && v.Size == 0 && v.MimeType == probeMime &&
+-			v.AppProperties[metadataProbeProperty] == v.Id && v.AppProperties[guardPassedProperty] == cert(v.Id) {
+-			f.readerGuards[shape] = guardProven
+-			return true, nil
++		// An interrupted start or an unconfirmed terminal name is never
++		// edited or reused. Preserve it and use a fresh generated ID.
++		occupied := false
++		for _, state := range []string{"unsupported", "verified"} {
++			ids, err := lookup(destDir, state)
++			if err != nil {
++				return false, err
++			}
++			if len(ids) == 0 {
++				continue
++			}
++			occupied = true
++			if len(ids) != 1 {
++				continue
++			}
++			v, err := f.reservationInfo(ctx, ids[0])
++			if err != nil {
++				return false, err
++			}
++			owned := matchesCommitLocation(v, ids[0], candidate+state, dest) && v.Size == 0 && v.MimeType == probeMime && v.AppProperties[metadataProbeProperty] == v.Id
++			if owned && state == "unsupported" {
++				return false, nil
++			}
++			if owned && v.AppProperties[guardPassedProperty] == cert(v.Id) {
++				return true, nil
++			}
+ 		}
+-		return false, nil
+-	}
+-	for _, pair := range [][2]string{{origDir, "start"}, {destDir, "unsupported"}} {
+-		ids, err := lookup(pair[0], pair[1])
++		if occupied {
++			continue
++		}
++		started, err := lookup(origDir, "start")
+ 		if err != nil {
+ 			return false, err
+ 		}
+-		if len(ids) > 0 {
+-			f.readerGuards[shape] = guardAbsent
+-			return false, nil
++		if len(started) == 0 {
++			leaf = candidate
++			break
+ 		}
+ 	}
++	if leaf == "" {
++		return false, nil
++	}
+ 	id, err := f.SafeReserveID(ctx)
+ 	if err != nil {
+ 		return false, err
+@@ -108,7 +148,7 @@ func (f *Fs) readerMetadataGuard(ctx context.Context, shape readerGuardShape, al
+ 		return matchesCommitLocation(v, id, name, parent) && v.Size == 0 && v.MimeType == probeMime && v.AppProperties[metadataProbeProperty] == id
+ 	}
+ 	if !known(first, meta.Name, folder) || strongValidator(first) == "" || first.Version <= 0 {
+-		f.readerGuards[shape] = guardAbsent
++
+ 		return false, nil
+ 	}
+ 	// Change private metadata to obtain a newer real validator. This setup
+@@ -119,7 +159,7 @@ func (f *Fs) readerMetadataGuard(ctx context.Context, shape readerGuardShape, al
+ 	}
+ 	tag := strongValidator(next)
+ 	if !known(next, meta.Name, folder) || next.Version <= first.Version || tag == "" || tag == strongValidator(first) {
+-		f.readerGuards[shape] = guardAbsent
++
+ 		return false, nil
+ 	}
+ 	update := func(name, etag string) (*driveapi.File, error) {
+@@ -135,13 +175,13 @@ func (f *Fs) readerMetadataGuard(ctx context.Context, shape readerGuardShape, al
+ 	}
+ 	_, err = update("unsupported", strongValidator(first))
+ 	if err == nil {
+-		f.readerGuards[shape] = guardAbsent
++
+ 		return false, nil
+ 	}
+ 	if !staleBackupWrite(err) {
+ 		var status *googleapi.Error
+ 		if errors.As(err, &status) && (status.Code == http.StatusForbidden || status.Code == http.StatusBadRequest) {
+-			f.readerGuards[shape] = guardAbsent
++
+ 			return false, nil
+ 		}
+ 		return false, err
+@@ -162,6 +202,6 @@ func (f *Fs) readerMetadataGuard(ctx context.Context, shape readerGuardShape, al
+ 	if !known(v, leaf+"verified", dest) || v.AppProperties[guardPassedProperty] != cert(id) {
+ 		return false, nil
+ 	}
+-	f.readerGuards[shape] = guardProven
++
+ 	return true, nil
+ }

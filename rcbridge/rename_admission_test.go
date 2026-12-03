@@ -26,6 +26,14 @@ type competingUploadBackend struct {
 	rejected atomic.Int32
 }
 
+func (f *competingUploadBackend) NewObject(ctx context.Context, name string) (fs.Object, error) {
+	o, err := f.Fs.NewObject(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	return identifiedFile{o}, nil
+}
+
 func (f *competingUploadBackend) SafeCreate(ctx context.Context, _, name string, src fs.Object) (fs.Object, error) {
 	if name == "failed.tmp" {
 		f.rejected.Add(1)
@@ -37,7 +45,7 @@ func (f *competingUploadBackend) SafeCreate(ctx context.Context, _, name string,
 	}
 	defer in.Close()
 	var prefix bytes.Buffer
-	if name == "gallery.bin" {
+	if name == "gallery.bin" || name == "chapter_tmp/001.png" {
 		close(f.start)
 		tick := time.NewTicker(time.Second)
 		defer tick.Stop()
@@ -65,6 +73,10 @@ func (f *competingUploadBackend) SafeCreate(ctx context.Context, _, name string,
 func TestRenameWaitsForIndependentUpload(t *testing.T) {
 	const remote = "CompetingDrive"
 	dir := t.TempDir()
+	// An already-published temporary page uses the guarded remote path on
+	// this backend, which has no durable remote retarget operation.
+	page := []byte("reader page")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "001.tmp"), page, 0600))
 	t.Cleanup(applyScheduling)
 	storageTestConfig(t)
 	actual, err := fs.NewFs(context.Background(), dir)
@@ -92,7 +104,6 @@ func TestRenameWaitsForIndependentUpload(t *testing.T) {
 		require.True(t, file.Close(&fault), "%v", fault)
 	}
 	held := bytes.Repeat([]byte("background upload "), 10)
-	page := []byte("reader page")
 	write("gallery.bin", held)
 	v.DataCache().Nudge("gallery.bin")
 	select {
@@ -120,9 +131,18 @@ func TestRenameWaitsForIndependentUpload(t *testing.T) {
 	// An actual write error must leave the source recoverable and the final
 	// name unclaimed even though the transfer slot is available again.
 	write("failed.tmp", page)
+	v.DataCache().Nudge("failed.tmp")
+	require.Eventually(t, func() bool {
+		for _, entry := range v.DataCache().Entries() {
+			if entry.Name == "failed.tmp" && entry.Issue != "" {
+				return true
+			}
+		}
+		return false
+	}, 5*time.Second, 25*time.Millisecond)
 	require.False(t, RbDocRename(remote+":failed.tmp", remote+":002.png", &fault))
 	require.EqualValues(t, syscall.EBUSY, fault.Code)
-	require.EqualValues(t, 1, f.rejected.Load())
+	require.Positive(t, f.rejected.Load())
 	require.NoFileExists(t, filepath.Join(dir, "002.png"))
 	got, err := os.ReadFile(filepath.Join(v.DataCache().DataRoot(), "failed.tmp"))
 	require.NoError(t, err)

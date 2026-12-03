@@ -99,6 +99,12 @@ When a reader saves a file to a managed Drive remote, RSAF buffers the bytes in 
 
 **Profiles.** Balanced is the default, with a 2 GiB starting budget and two concurrent uploads. Low Latency starts at 5 GiB and three uploads. Storage Saver starts at 512 MiB and one upload. All three have a five-second default write-back delay after close. A metered connection limits managed upload concurrency. Select a preset, edit values if necessary, then tap **Apply profile**.
 
+**Reader folders that frequently rewrite files.** Under **Performance and cache**, choose **Add reader folder for replacement backups** and select the exact reader folder. Repeat for a second reader. Keep the recovery directory outside both selections. If Drive supports the guarded operation, RSAF can keep the old file in `.rsaf-recovery` at the root of the connection and publish the completed write at the reader's filename. Links and file-specific permissions follow the old file. People with access to the recovery folder may see backups. To stop new backups, tap **Disable replacement backups** for that folder. Previously protected conflicts remain available for recovery.
+
+For a resumed page, the reader may finish `001.tmp` and rename it to `001.png`. If Drive cannot verify moving the old partial, RSAF can publish the completed image at the vacant final name and keep the original partial on Drive. The dashboard reports `preserved-source` until that partial has been moved or removed and the final file has been verified again.
+
+When Mihon asks to remove a working folder while one of its pages is already uploading, the finished CBZ remains readable. In a selected reader folder, RSAF can verify the pages and move that working directory into `.rsaf-recovery`. This can leave a second copy of the chapter's pages. After checking the CBZ, you can remove the matching backup in Drive.
+
 | Adjustable field | What it changes |
 |---|---|
 | Cache budget / maximum cache age | How much eligible clean data RSAF aims to retain, and for how long. |

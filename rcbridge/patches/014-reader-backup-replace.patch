@@ -1,0 +1,683 @@
+diff --git a/backend/drive/drive.go b/backend/drive/drive.go
+index 3f36b54..fa94900 100644
+--- a/backend/drive/drive.go
++++ b/backend/drive/drive.go
+@@ -73,5 +73,5 @@ const (
+ 	minChunkSize     = fs.SizeSuffix(googleapi.MinUploadChunkSize)
+ 	defaultChunkSize = 8 * fs.Mebi
+-	partialFields    = "id,name,size,md5Checksum,sha1Checksum,sha256Checksum,trashed,explicitlyTrashed,modifiedTime,createdTime,mimeType,parents,webViewLink,shortcutDetails,exportLinks,resourceKey"
++	partialFields    = "id,name,version,size,md5Checksum,sha1Checksum,sha256Checksum,trashed,explicitlyTrashed,modifiedTime,createdTime,mimeType,parents,webViewLink,shortcutDetails,exportLinks,resourceKey"
+ 	listRGrouping    = 50   // number of IDs to search at once when using ListR
+ 	listRInputBuffer = 1000 // size of input buffer when using ListR
+@@ -883,4 +883,5 @@ type Fs struct {
+ 
+ type baseObject struct {
++	revision int64 // Drive's monotonic per-object version from the same metadata snapshot.
+ 	fs           *Fs          // what this object is part of
+ 	remote       string       // The remote path
+@@ -1567,4 +1568,5 @@ func (f *Fs) newBaseObject(ctx context.Context, remote string, info *drive.File)
+ 		remote:       remote,
+ 		id:           info.Id,
++		revision:     info.Version,
+ 		modifiedDate: modifiedDate,
+ 		mimeType:     info.MimeType,
+diff --git a/backend/drive/reader_backup.go b/backend/drive/reader_backup.go
+new file mode 100644
+index 0000000..e049c93
+--- /dev/null
++++ b/backend/drive/reader_backup.go
+@@ -0,0 +1,279 @@
++package drive
++
++import (
++	"context"
++	"errors"
++	"net/http"
++	"path"
++	"strconv"
++	"strings"
++	"sync"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fs/hash"
++	driveapi "google.golang.org/api/drive/v3"
++	"google.golang.org/api/googleapi"
++)
++
++const readerRecoveryDir = ".rsaf-recovery"
++const recoveryFolderProperty = "rsafReaderRecoveryFolder"
++const backupForProperty = "rsafReaderBackupFor"
++const backupVersionProperty = "rsafReaderBackupVersion"
++const promotedFromProperty = "rsafReaderPromotedFrom"
++const metadataProbeProperty = "rsafReaderMetadataProbe"
++
++func (o *Object) ReaderBaseVersion() int64 {
++	if isShortcutID(o.ID()) {
++		return 0
++	}
++	return o.revision
++}
++
++var recoveryFolderCreation sync.Mutex
++
++// A folder merely bearing our visible name is insufficient. Bind the private
++// marker to its own Drive ID and verify its actual parent and name on each use.
++func (f *Fs) recoveryFolder(ctx context.Context) (string, error) {
++	recoveryFolderCreation.Lock()
++	defer recoveryFolderCreation.Unlock()
++	ids, err := f.visibleNameIDs(ctx, readerRecoveryDir)
++	if err != nil {
++		return "", err
++	}
++	if len(ids) == 0 {
++		root, err := f.dirCache.FindDir(ctx, "", false)
++		if err != nil {
++			return "", err
++		}
++		id, err := f.SafeReserveID(ctx)
++		if err != nil {
++			return "", err
++		}
++		meta := &driveapi.File{
++			Id: id, Name: readerRecoveryDir, MimeType: driveFolderType, Parents: []string{actualID(root)},
++			AppProperties: map[string]string{recoveryFolderProperty: id},
++		}
++		_, err = f.svc.Files.Create(meta).SupportsAllDrives(true).Fields("id").Context(ctx).Do()
++		if err != nil {
++			return "", err
++		}
++		ids, err = f.visibleNameIDs(ctx, readerRecoveryDir)
++		if err != nil {
++			return "", err
++		}
++	}
++	if len(ids) != 1 {
++		return "", nil
++	}
++	id := ids[0]
++	folder, err := f.reservationInfo(ctx, id)
++	if err != nil {
++		return "", err
++	}
++	if folder.MimeType != driveFolderType || folder.AppProperties[recoveryFolderProperty] != id ||
++		f.requireCommitLocation(ctx, readerRecoveryDir, id, folder) != nil {
++		return "", nil
++	}
++	f.dirCache.Put(readerRecoveryDir, id)
++	return id, nil
++}
++
++func staleBackupWrite(err error) bool {
++	var apiErr *googleapi.Error
++	return errors.As(err, &apiErr) && apiErr.Code == http.StatusPreconditionFailed
++}
++
++// Obtain two successive real validators on the new file. The previous valid
++// token must be rejected, not just a fabricated or syntactically invalid one.
++func (f *Fs) verifyReaderMetadataGuard(ctx context.Context, saved *driveapi.File, readerParent string) (*driveapi.File, bool, error) {
++	oldTag := strongValidator(saved)
++	if oldTag == "" || saved.Version <= 0 {
++		return saved, false, nil
++	}
++	if len(saved.Parents) != 1 || saved.Parents[0] == readerParent {
++		return saved, false, nil
++	}
++	probe := &driveapi.File{Name: saved.Name, ModifiedTime: saved.ModifiedTime,
++		AppProperties: map[string]string{metadataProbeProperty: strconv.FormatInt(saved.Version, 10)}}
++	// Use the same metadata PATCH and both parent parameters as real moves. Keeping
++	// the present parent and removing an absent one has no namespace side effects.
++	put := func() (*driveapi.File, error) {
++		call := f.svc.Files.Update(saved.Id, probe).AddParents(saved.Parents[0]).RemoveParents(readerParent).
++			Fields(reservationFields).SupportsAllDrives(true).Context(ctx)
++		call.Header().Set("If-Match", oldTag)
++		return call.Do()
++	}
++	next, err := put()
++	if err != nil {
++		var apiErr *googleapi.Error
++		if errors.As(err, &apiErr) && (apiErr.Code == http.StatusBadRequest || apiErr.Code == http.StatusForbidden) {
++			return saved, false, nil
++		}
++		return saved, false, err
++	}
++	if next.Version <= saved.Version || strongValidator(next) == "" || strongValidator(next) == oldTag ||
++		!matchesCommitLocation(next, saved.Id, saved.Name, saved.Parents[0]) || next.Size != saved.Size || next.Md5Checksum != saved.Md5Checksum {
++		return next, false, nil
++	}
++	_, err = put()
++	if staleBackupWrite(err) {
++		return next, true, nil
++	}
++	return next, false, err
++}
++
++// Check the old ID and full baseline including a nonempty content hash.
++func (f *Fs) matchesReaderBase(ctx context.Context, name, expected string, old *driveapi.File) bool {
++	if old.Trashed || old.Size <= 0 || old.Md5Checksum == "" || expected == "" {
++		return false
++	}
++	obj, err := f.newObjectWithInfo(ctx, name, old)
++	if err != nil {
++		return false
++	}
++	digest, err := obj.Hash(ctx, f.Hashes().GetOne())
++	return err == nil && digest != "" && strings.HasSuffix(expected, ","+digest) && fs.Fingerprint(ctx, obj, false) == expected
++}
++
++// Move the old ID to the verified root-level recovery folder, preserving its
++// bytes, modification time and links. Replaying an acknowledged or ambiguous
++// move recognizes the exact old ID, backup location and transaction marker.
++func (f *Fs) parkReaderBase(ctx context.Context, base, id, name, fingerprint, folder string, version int64) (bool, error) {
++	old, err := f.reservationInfo(ctx, base)
++	if errors.Is(err, fs.ErrorObjectNotFound) {
++		return false, nil
++	}
++	if err != nil {
++		return false, err
++	}
++	backup := f.opt.Enc.FromStandardName(path.Base(name)) + " (RSAF backup " + id + ")"
++	isBackup := func(v *driveapi.File) bool {
++		return matchesCommitLocation(v, base, backup, folder) && v.AppProperties[backupForProperty] == id &&
++			v.AppProperties[backupVersionProperty] == strconv.FormatInt(version, 10) &&
++			f.matchesReaderBase(ctx, name, fingerprint, v)
++	}
++	if isBackup(old) {
++		return true, nil
++	}
++	if version <= 0 || old.Version != version || f.requireCommitLocation(ctx, name, base, old) != nil ||
++		!f.matchesReaderBase(ctx, name, fingerprint, old) || strongValidator(old) == "" {
++		return false, nil
++	}
++	if err = f.SafeCheckName(ctx, base, name); err != nil {
++		return false, err
++	}
++	update := &driveapi.File{Name: backup, ModifiedTime: old.ModifiedTime,
++		AppProperties: map[string]string{backupForProperty: id, backupVersionProperty: strconv.FormatInt(version, 10)}}
++	call := f.svc.Files.Update(base, update).AddParents(folder).RemoveParents(old.Parents[0]).
++		Fields(reservationFields).SupportsAllDrives(true).Context(ctx)
++	call.Header().Set("If-Match", strongValidator(old))
++	parked, err := call.Do()
++	if staleBackupWrite(err) {
++		return false, nil
++	}
++	if err != nil {
++		return false, err
++	}
++	if !isBackup(parked) {
++		return false, errors.New("Drive could not verify the backed-up reader revision")
++	}
++	return true, nil
++}
++
++// SafeBackupReplace never writes media to an existing Drive ID. The caller's
++// durable journal identifies the original and the separately staged local bytes.
++func (f *Fs) SafeBackupReplace(ctx context.Context, base, id, name, fingerprint string, version int64, payload fs.Object) (fs.Object, bool, error) {
++	if base == "" || base == id || isShortcutID(base) {
++		return nil, true, errors.New("invalid original reader identity")
++	}
++	sum, err := payload.Hash(ctx, hash.MD5)
++	if err != nil {
++		return nil, true, err
++	}
++	if sum == "" {
++		return nil, true, errors.New("staged reader checksum unavailable")
++	}
++	folder, err := f.recoveryFolder(ctx)
++	if err != nil {
++		return nil, true, err
++	}
++	if folder == "" {
++		return nil, true, errors.New("cannot identify RSAF's Drive recovery folder")
++	}
++	stage := path.Join(readerRecoveryDir, "pending-"+id+"-"+path.Base(name))
++	saved, err := f.reservationInfo(ctx, id)
++	if errors.Is(err, fs.ErrorObjectNotFound) {
++		if _, err = f.SafeCreate(ctx, id, stage, payload); err != nil {
++			return nil, true, err
++		}
++		saved, err = f.reservationInfo(ctx, id)
++	}
++	if err != nil {
++		return nil, true, err
++	}
++	matches := func(v *driveapi.File) bool { return v.Size == payload.Size() && strings.EqualFold(v.Md5Checksum, sum) }
++	if !matches(saved) {
++		return nil, true, errors.New("staged reader file changed")
++	}
++	canonical := f.requireCommitLocation(ctx, name, id, saved) == nil
++	if canonical {
++		if saved.AppProperties[promotedFromProperty] != base {
++			return nil, false, errors.New("new reader object moved outside the replacement transaction")
++		}
++		if err := f.SafeCheckName(ctx, id, name); err != nil {
++			return nil, false, err
++		}
++		o, err := f.newObjectWithInfo(ctx, name, saved)
++		return o, false, err
++	}
++	if err := f.requireCommitLocation(ctx, stage, id, saved); err != nil {
++		return nil, true, err
++	}
++	if err := f.SafeCheckName(ctx, id, stage); err != nil {
++		return nil, true, err
++	}
++	leaf, parent, err := f.dirCache.FindPath(ctx, name, false)
++	if err != nil {
++		return nil, true, err
++	}
++	hold := func(err error) (fs.Object, bool, error) {
++		if err != nil {
++			return nil, true, err
++		}
++		staged, err := f.SafeByID(ctx, id, stage)
++		return staged, true, err
++	}
++	// Probe only the new, separately verified object. If the endpoint accepts a
++	// stale validator, the original stays completely untouched.
++	saved, guarded, err := f.verifyReaderMetadataGuard(ctx, saved, actualID(parent))
++	if err != nil || !guarded {
++		return hold(err)
++	}
++	parked, err := f.parkReaderBase(ctx, base, id, name, fingerprint, folder, version)
++	if err != nil || !parked {
++		return hold(err)
++	}
++	ids, err := f.visibleNameIDs(ctx, name)
++	if err != nil || len(ids) != 0 {
++		return hold(err)
++	}
++	// Only this new ID can change here. A third writer racing the vacancy
++	// check cannot have its bytes or name replaced. Final uniqueness is checked.
++	publish := &driveapi.File{Name: f.opt.Enc.FromStandardName(leaf), ModifiedTime: saved.ModifiedTime,
++		AppProperties: map[string]string{promotedFromProperty: base}}
++	call := f.svc.Files.Update(id, publish).AddParents(actualID(parent)).RemoveParents(folder).
++		Fields(reservationFields).SupportsAllDrives(true).Context(ctx)
++	call.Header().Set("If-Match", strongValidator(saved))
++	promoted, err := call.Do()
++	if err != nil {
++		return nil, true, err
++	}
++	if !matches(promoted) || f.requireCommitLocation(ctx, name, id, promoted) != nil {
++		return nil, true, errors.New("cannot verify promoted reader file")
++	}
++	if err := f.SafeCheckName(ctx, id, name); err != nil {
++		return nil, false, err
++	}
++	o, err := f.newObjectWithInfo(ctx, name, promoted)
++	return o, false, err
++}
+diff --git a/backend/drive/reader_backup_test.go b/backend/drive/reader_backup_test.go
+new file mode 100644
+index 0000000..71cd3b3
+--- /dev/null
++++ b/backend/drive/reader_backup_test.go
+@@ -0,0 +1,155 @@
++package drive
++
++import (
++	"context"
++	"crypto/md5"
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"path"
++	"strings"
++	"sync"
++	"testing"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fstest/mockobject"
++	"github.com/rclone/rclone/lib/dircache"
++	"github.com/stretchr/testify/require"
++	driveapi "google.golang.org/api/drive/v3"
++)
++
++func TestGuardedReaderBackup(t *testing.T) {
++	for _, tc := range []string{"replace", "same bytes newer revision", "ignored guard", "ignored parent move guard", "missing validator", "foreign recovery folder",
++		"edit during park", "occupant after park", "lose park response", "lose promote response"} {
++		t.Run(tc, func(t *testing.T) {
++			const name = "Gallery/.ehviewer"
++			const stagedLeaf = "pending-new-.ehviewer"
++			const stamp = "2025-01-02T00:00:00.000Z"
++			makeFile := func(id, name, parent, data string) *driveapi.File {
++				return &driveapi.File{Id: id, Name: name, Parents: []string{parent}, MimeType: "application/octet-stream", Version: 1, ModifiedTime: stamp,
++					Md5Checksum: fmt.Sprintf("%x", md5.Sum([]byte(data))), Size: int64(len(data)), AppProperties: map[string]string{}}
++			}
++			old := makeFile("old", ".ehviewer", "library", "v1")
++			newFile := makeFile("new", stagedLeaf, "recovery", "v2")
++			folder := makeFile("recovery", readerRecoveryDir, "root-id", "")
++			folder.MimeType = driveFolderType
++			folder.AppProperties[recoveryFolderProperty] = folder.Id
++			if tc == "foreign recovery folder" {
++				delete(folder.AppProperties, recoveryFolderProperty)
++			}
++			library := makeFile("library", "Gallery", "root-id", "")
++			library.MimeType = driveFolderType
++			rows := map[string]*driveapi.File{old.Id: old, newFile.Id: newFile, folder.Id: folder, library.Id: library}
++			injected := false
++			f := newPermissionTestFs(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				w.Header().Set("Content-Type", "application/json")
++				id := path.Base(r.URL.Path)
++				if id == "files" {
++					var listing driveapi.FileList
++					q := r.URL.Query().Get("q")
++					for _, row := range rows {
++						if strings.Contains(q, "'"+row.Parents[0]+"' in parents") && strings.Contains(q, "name='"+row.Name+"'") {
++							listing.Files = append(listing.Files, row)
++						}
++					}
++					_ = json.NewEncoder(w).Encode(listing)
++					return
++				}
++				row := rows[id]
++				if row == nil {
++					http.NotFound(w, r)
++					return
++				}
++				tag := func() string { return fmt.Sprintf("\"v%d\"", row.Version) }
++				if r.Method == http.MethodPatch {
++					var change driveapi.File
++					if err := json.NewDecoder(r.Body).Decode(&change); err != nil {
++						http.Error(w, "bad JSON", 400)
++						return
++					}
++					park := id == old.Id && r.URL.Query().Get("addParents") == folder.Id
++					promote := id == newFile.Id && change.Name == ".ehviewer"
++					if park && tc == "edit during park" && !injected {
++						injected = true
++						row.Version++
++						row.Md5Checksum = fmt.Sprintf("%x", md5.Sum([]byte("v3")))
++					}
++					ignores := tc == "ignored guard" || (tc == "ignored parent move guard" && r.URL.Query().Get("addParents") != "")
++					if cond := r.Header.Get("If-Match"); !ignores && cond != "" && cond != tag() {
++						http.Error(w, "stale", 412)
++						return
++					}
++					if change.Name != "" {
++						row.Name = change.Name
++					}
++					if to := r.URL.Query().Get("addParents"); to != "" {
++						row.Parents = []string{to}
++					}
++					for k, v := range change.AppProperties {
++						row.AppProperties[k] = v
++					}
++					row.Version++
++					if tc == "occupant after park" && park {
++						rows["third"] = makeFile("third", ".ehviewer", "library", "v3")
++					}
++					if !injected && ((tc == "lose park response" && park) || (tc == "lose promote response" && promote)) {
++						injected = true
++						http.Error(w, "lost acknowledgment", 503)
++						return
++					}
++				}
++				if tc != "missing validator" {
++					w.Header().Set("ETag", tag())
++				}
++				_ = json.NewEncoder(w).Encode(row)
++			}))
++			f.dirResourceKeys = new(sync.Map)
++			f.rootFolderID = "root-id"
++			f.dirCache = dircache.New("", "root-id", f)
++			f.dirCache.Put("Gallery", "library")
++			f.features = &fs.Features{}
++			f.opt.SkipGdocs = true
++			ctx := context.Background()
++			o, err := f.newObjectWithInfo(ctx, name, old)
++			require.NoError(t, err)
++			fp := fs.Fingerprint(ctx, o, false)
++			if tc == "same bytes newer revision" {
++				old.Version++
++			}
++			payload := mockobject.New(name).WithContent([]byte("v2"), mockobject.SeekModeNone)
++			run := func() (fs.Object, bool, error) {
++				return f.SafeBackupReplace(ctx, old.Id, newFile.Id, name, fp, 1, payload)
++			}
++			result, conflict, err := run()
++			if strings.HasPrefix(tc, "lose ") {
++				require.Error(t, err)
++				result, conflict, err = run()
++			}
++			if tc == "foreign recovery folder" {
++				require.Error(t, err)
++				require.Equal(t, []string{"library"}, old.Parents)
++				return
++			}
++			require.NoError(t, err)
++			require.NotNil(t, result)
++			finished := tc == "replace" || strings.HasPrefix(tc, "lose ")
++			require.Equal(t, !finished, conflict)
++			require.Equal(t, fmt.Sprintf("%x", md5.Sum([]byte("v2"))), newFile.Md5Checksum)
++			if finished {
++				require.Equal(t, ".ehviewer", newFile.Name)
++				require.Equal(t, []string{folder.Id}, old.Parents)
++			} else {
++				require.Equal(t, stagedLeaf, newFile.Name)
++			}
++			if tc == "edit during park" {
++				require.Equal(t, fmt.Sprintf("%x", md5.Sum([]byte("v3"))), old.Md5Checksum)
++			}
++			if tc == "occupant after park" {
++				require.Equal(t, ".ehviewer", rows["third"].Name)
++			}
++			if !finished && tc != "occupant after park" {
++				require.Equal(t, []string{"library"}, old.Parents)
++			}
++		})
++	}
++}
+diff --git a/vfs/vfscache/cache.go b/vfs/vfscache/cache.go
+index 81d6c74..a499093 100644
+--- a/vfs/vfscache/cache.go
++++ b/vfs/vfscache/cache.go
+@@ -13,4 +13,5 @@ import (
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+@@ -41,4 +42,5 @@ import (
+ // Cache opened files
+ type Cache struct {
++	readerBackupFolders atomic.Pointer[[]string]
+ 	renameSources       sync.Map // logically removed source path -> item that still needs it
+ 	recoveredRenameDirs []string // populated during initial replay, before New returns
+@@ -144,4 +146,5 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
+ 
+ 	// load in the cache and metadata off disk
++	c.SetReaderBackupFolders(opt.ReaderBackupFolders)
+ 	err = c.reload(ctx)
+ 	if err != nil {
+diff --git a/vfs/vfscache/item.go b/vfs/vfscache/item.go
+index ccf2f2f..0ff854f 100644
+--- a/vfs/vfscache/item.go
++++ b/vfs/vfscache/item.go
+@@ -92,4 +92,6 @@ type pendingEmptyCreate struct {
+ // Info is persisted to backing store
+ type Info struct {
++	BackupReplace bool `json:",omitempty"`
++	BaseRevision int64 `json:",omitempty"`
+ 	FinishSource bool                  `json:",omitempty"`
+ 	MoveID       string                `json:",omitempty"`
+@@ -484,7 +486,9 @@ func (item *Item) _dirty() {
+ 	if !item.info.Dirty {
+ 		item.info.BaseID = ""
++		item.info.BaseRevision = 0
+ 		if item.o != nil {
+ 			if id, ok := item.o.(fs.IDer); ok {
+ 				item.info.BaseID = id.ID()
++				item.info.BaseRevision = readerBaseRevision(item.o)
+ 			}
+ 		}
+@@ -493,4 +497,5 @@ func (item *Item) _dirty() {
+ 		item.info.Conflict = false
+ 		item.info.FillEmpty = false
++		item.info.BackupReplace = false
+ 		item.info.Issue = ""
+ 		item.info.Dirty = true
+diff --git a/vfs/vfscache/local_rename.go b/vfs/vfscache/local_rename.go
+index bad8f6f..9cec375 100644
+--- a/vfs/vfscache/local_rename.go
++++ b/vfs/vfscache/local_rename.go
+@@ -155,5 +155,5 @@ func (c *Cache) recoverLocalMutations() error {
+ // sealed every byte. Recovery entries, open descriptors and uncertain
+ // operations cannot be redirected by a reader.
+-func (info Info) continuingPromotion() bool { return info.FillEmpty }
++func (info Info) continuingPromotion() bool { return info.FillEmpty || info.BackupReplace }
+ 
+ func (i *Item) sealedMutation() bool {
+diff --git a/vfs/vfscache/pending_generation.go b/vfs/vfscache/pending_generation.go
+index cfa2f2b..1d98d21 100644
+--- a/vfs/vfscache/pending_generation.go
++++ b/vfs/vfscache/pending_generation.go
+@@ -107,4 +107,5 @@ func (item *Item) settleGeneration(ctx context.Context, backend safeBackend, nam
+ 		item.info.BaseID = id
+ 		item.info.Fingerprint = observedFingerprint
++		item.info.BaseRevision = readerBaseRevision(obj)
+ 	}
+ 	item.info.CommitID = ""
+diff --git a/vfs/vfscache/reader_backup.go b/vfs/vfscache/reader_backup.go
+new file mode 100644
+index 0000000..23a6107
+--- /dev/null
++++ b/vfs/vfscache/reader_backup.go
+@@ -0,0 +1,54 @@
++package vfscache
++
++import (
++	"context"
++	"encoding/json"
++	"path"
++	"strings"
++
++	"github.com/rclone/rclone/fs"
++)
++
++type readerBackupBackend interface {
++	SafeBackupReplace(ctx context.Context, base, id, name, fingerprint string, version int64, payload fs.Object) (fs.Object, bool, error)
++}
++
++func readerBaseRevision(obj fs.Object) int64 {
++	if o, ok := obj.(interface{ ReaderBaseVersion() int64 }); ok {
++		return o.ReaderBaseVersion()
++	}
++	return 0
++}
++
++// SetReaderBackupFolders applies to new transactions. A journaled backup keeps its
++// existing ownership and reserved IDs so a restart or settings change is replayable.
++func (c *Cache) SetReaderBackupFolders(encoded string) {
++	var roots []string
++	if json.Unmarshal([]byte(encoded), &roots) != nil {
++		roots = nil
++	}
++	for _, root := range roots {
++		if root == "" || root == "." || root == ".." || path.Clean(root) != root ||
++			strings.HasPrefix(root, "/") || strings.HasPrefix(root, "../") ||
++			root == ".rsaf-recovery" || strings.HasPrefix(root, ".rsaf-recovery/") {
++			roots = nil
++			break
++		}
++	}
++	c.readerBackupFolders.Store(&roots)
++}
++
++// CanDeferReplace reports whether the path is in a reader folder that has opted
++// into backup replacement. The Drive backend checks the individual revision.
++func (c *Cache) CanDeferReplace(name string) bool {
++	roots := c.readerBackupFolders.Load()
++	if roots == nil || path.Clean(name) != name {
++		return false
++	}
++	for _, root := range *roots {
++		if strings.HasPrefix(name, root+"/") {
++			return true
++		}
++	}
++	return false
++}
+diff --git a/vfs/vfscache/reader_backup_test.go b/vfs/vfscache/reader_backup_test.go
+new file mode 100644
+index 0000000..baaaf38
+--- /dev/null
++++ b/vfs/vfscache/reader_backup_test.go
+@@ -0,0 +1,23 @@
++package vfscache
++
++import (
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestReaderBackupFolderScope(t *testing.T) {
++	c := new(Cache)
++	const page = "Series/chapter/page.jpg"
++	require.False(t, c.CanDeferReplace(page))
++	c.SetReaderBackupFolders(`["Series","nested/library"]`)
++	require.True(t, c.CanDeferReplace(page))
++	require.True(t, c.CanDeferReplace("nested/library/.ehviewer"))
++	for _, outside := range []string{"Series", "Series2/a", "Series/../other/a", ".rsaf-recovery/file"} {
++		require.False(t, c.CanDeferReplace(outside))
++	}
++	for _, invalid := range []string{"", `[""]`, `["/"]`, `["Series/../other"]`, `[".rsaf-recovery"]`, `[".rsaf-recovery/nested"]`, `["../other"]`, `["Series/"]`, `["."]`} {
++		c.SetReaderBackupFolders(invalid)
++		require.False(t, c.CanDeferReplace(page))
++	}
++}
+diff --git a/vfs/vfscache/safe_write.go b/vfs/vfscache/safe_write.go
+index 1fdaf8d..764c70c 100644
+--- a/vfs/vfscache/safe_write.go
++++ b/vfs/vfscache/safe_write.go
+@@ -346,4 +346,5 @@ func (item *Item) commitAt(ctx context.Context, backend safeBackend, name string
+ 	base, id, fingerprint, conflict, issue, fillEmpty := item.info.BaseID, item.info.CommitID, item.info.Fingerprint, item.info.Conflict, item.info.Issue, item.info.FillEmpty
+ 	pendingEmpty := item.info.PendingEmpty
++	backupReplace := item.info.BackupReplace
+ 	item.mu.Unlock()
+ 	verify := func(o fs.Object) bool { return matchingPayload(ctx, o, payload.Size(), sum) }
+@@ -380,4 +381,5 @@ func (item *Item) commitAt(ctx context.Context, backend safeBackend, name string
+ 	item.mu.Lock()
+ 	base, id, fingerprint = item.info.BaseID, item.info.CommitID, item.info.Fingerprint
++	baseRevision := item.info.BaseRevision
+ 	item.mu.Unlock()
+ 	if id == "" {
+@@ -449,4 +451,6 @@ func (item *Item) commitAt(ctx context.Context, backend safeBackend, name string
+ 					return updated, nil
+ 				}
++				_, canBackup := backend.(readerBackupBackend)
++				backupReplace = canBackup && baseRevision > 0 && current.Size() > 0 && fingerprint != "" && item.c.CanDeferReplace(name)
+ 			}
+ 		}
+@@ -473,4 +477,5 @@ func (item *Item) commitAt(ctx context.Context, backend safeBackend, name string
+ 		}
+ 		item.info.CommitID, item.info.Conflict, item.info.FillEmpty = id, conflict, fillEmpty
++		item.info.BackupReplace = backupReplace
+ 		item.info.BaseID, item.info.Fingerprint, item.info.PendingEmpty = base, fingerprint, nil
+ 		err = item._save()
+@@ -486,5 +491,14 @@ func (item *Item) commitAt(ctx context.Context, backend safeBackend, name string
+ 	var err error
+ 	var remote fs.Object
+-	if fillEmpty {
++	if backupReplace {
++		b, ok := backend.(readerBackupBackend)
++		if !ok {
++			return nil, errors.New("reader backup transaction cannot resume on this backend")
++		}
++		remote, conflict, err = b.SafeBackupReplace(ctx, base, id, name, fingerprint, baseRevision, payload)
++		if err == nil {
++			target = remote.Remote()
++		}
++	} else if fillEmpty {
+ 		remote, conflict, err = backend.SafePromote(ctx, base, id, name, target, fingerprint, payload)
+ 		if !conflict {
+diff --git a/vfs/vfscommon/options.go b/vfs/vfscommon/options.go
+index a91bfaa..6d859b8 100644
+--- a/vfs/vfscommon/options.go
++++ b/vfs/vfscommon/options.go
+@@ -184,4 +184,5 @@ func init() {
+ // Options is options for creating the vfs
+ type Options struct {
++	ReaderBackupFolders string `config:"-"` // JSON-encoded opted-in reader paths relative to this remote.
+ 	InitiallyPaused bool `config:"-"`
+ 	SafeWriteback   bool `config:"-"`

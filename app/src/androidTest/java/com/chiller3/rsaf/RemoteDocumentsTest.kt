@@ -3,6 +3,7 @@ package com.chiller3.rsaf
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.chiller3.rsaf.rclone.RemoteDocuments
+import com.chiller3.rsaf.rclone.ReaderBackupFolders
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertThrows
@@ -12,6 +13,17 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class RemoteDocumentsTest {
+    @Test
+    fun readerFolderPolicyBelongsToTheSelectedAccountAndRoot() {
+        val saved = mapOf("local-id:Mihon" to "original-root")
+        val binding = RemoteDocuments.Binding("local-id", "original-root")
+        assertEquals(mapOf("local-id:Mihon" to "Books:Mihon"),
+            ReaderBackupFolders.resolve(saved, mapOf("Books" to binding)))
+        for (replacement in listOf(binding.copy(fingerprint = "other-root"), binding.copy(id = "new-id"))) {
+            assertEquals(emptyMap<String, String>(), ReaderBackupFolders.resolve(saved, mapOf("Books" to replacement)))
+        }
+    }
+
     @Test
     fun addingAnUnrelatedRemoteDoesNotRotateLibraryGrants() {
         val library = mapOf(

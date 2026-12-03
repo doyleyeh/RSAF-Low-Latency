@@ -972,8 +972,8 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
      *
      * If the target already exists, a counter suffix is added to the display name (before the
      * extension, if any) to find a unique name. If a unique name cannot be found, the operation
-     * will fail. Managed Drive waits for the source upload to finish and checks the
-     * destination again on Drive before moving the file.
+     * will fail. Managed Drive journals eligible closed files at their new local
+     * names. Other moves wait for remote verification.
      *
      * @param displayName The filename, including the extension (if any)
      * @throws IOException if the target already exists and adding a counter suffix was not
@@ -1015,6 +1015,9 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         val (remote, config) = remoteConfigForDocument(documentId)
         enforceNotBlocked(remote, config)
 
+        // A reader may have closed the last page it copied into a CBZ before
+        // Android delivers the proxy descriptor's release callback.
+        waitForSourceDescriptors(documentId, includeReaders = true)
         val error = RbError()
         if (!Rcbridge.rbDocRemove(documentId, true, error)
             && error.code.toInt() != OsConstants.ENOENT) {

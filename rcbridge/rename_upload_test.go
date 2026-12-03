@@ -114,8 +114,18 @@ func TestRenameDuringSlowUpload(t *testing.T) {
 	require.Equal(t, len(b), file.WriteAt(b, len(b), 0, &fault))
 	require.False(t, RbDocRename("SlowDrive:chapter.tmp", "SlowDrive:chapter.cbz", &fault))
 	require.EqualValues(t, syscall.EBUSY, fault.Code, "an open writer requires action by its owner")
-	require.True(t, RbPerformanceAction("pause", &fault))
 	require.True(t, file.Close(&fault), "%v", fault)
+	v, err := getVfs("SlowDrive:")
+	require.NoError(t, err)
+	v.DataCache().Nudge("chapter.tmp")
+	// This backend cannot retarget an already submitted create. A paused or
+	// offline caller must still get EBUSY for that operation.
+	select {
+	case <-f.start:
+	case <-time.After(10 * time.Second):
+		t.Fatal("write-back did not begin")
+	}
+	require.True(t, RbPerformanceAction("pause", &fault))
 	require.False(t, RbDocRename("SlowDrive:chapter.tmp", "SlowDrive:chapter.cbz", &fault))
 	require.EqualValues(t, syscall.EBUSY, fault.Code, "a paused upload cannot progress")
 	RbPerformanceNetwork(false, false)
@@ -126,15 +136,6 @@ func TestRenameDuringSlowUpload(t *testing.T) {
 
 	done := make(chan bool, 1)
 	go func() { done <- RbDocRename("SlowDrive:chapter.tmp", "SlowDrive:chapter.cbz", &fault) }()
-	select {
-	case <-f.start:
-	case <-done:
-		t.Fatalf("rename ended before upload: %v", fault)
-	case <-time.After(10 * time.Second):
-		t.Fatal("write-back did not begin")
-	}
-	v, err := getVfs("SlowDrive:")
-	require.NoError(t, err)
 	read, jobs := v.DataCache().UploadProgress("chapter.tmp")
 	require.EqualValues(t, 1, read)
 	require.Equal(t, 1, jobs)
