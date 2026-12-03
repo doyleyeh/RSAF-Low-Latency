@@ -100,12 +100,7 @@ internal object ImagePrefetch {
         worker.execute {
             try {
                 for (page in pages) {
-                    if (!ready(version) || !Rcbridge.rbPerformanceCanPrefetch(page.doc)) break
-                    val remote = RcloneProvider.splitRemote(page.doc).first.trimEnd(':')
-                    val config = RcloneRpc.remoteConfigs[remote] ?: break
-                    if (!config.allowsImagePrefetch || config.hardBlockedOrDefault ||
-                        (config.softBlockedOrDefault && AppLock.isLocked)) break
-                    if (!warm(page, version)) break
+                    if (!ready(version) || !warm(page, version)) break
                 }
             } catch (_: Exception) {
                 // A failed speculative request is discarded. A foreground read reports its own error.
@@ -124,14 +119,22 @@ internal object ImagePrefetch {
         return false
     }
 
+    internal fun <T> openIfAccessible(
+        remote: String, eligible: (RcloneRpc.RemoteConfig) -> Boolean, open: () -> T?,
+    ): T? = PerformanceController.providerLock.read {
+        if (!RemoteDocuments.isAvailable(remote)) return@read null
+        val config = RcloneRpc.remoteConfigs[remote] ?: return@read null
+        if (!eligible(config) || config.hardBlockedOrDefault ||
+            (config.softBlockedOrDefault && AppLock.isLocked)) return@read null
+        open()
+    }
+
     private fun warm(page: ImagePage, version: Long): Boolean {
         val error = RbError()
-        val file = PerformanceController.providerLock.read {
-            if (synchronized(this) { generation != version } ||
-                !RemoteDocuments.isAvailable(page.doc.substringBefore(':')) ||
-                !Rcbridge.rbPerformanceCanPrefetch(page.doc)) return false
-            Rcbridge.rbDocOpen(page.doc, OsConstants.O_RDONLY.toLong(), 0, error)
-        } ?: return false
+        val file = openIfAccessible(page.doc.substringBefore(':'), { config ->
+            config.allowsImagePrefetch && Rcbridge.rbPerformanceCanPrefetch(page.doc) &&
+                    synchronized(this) { generation == version }
+        }) { Rcbridge.rbDocOpen(page.doc, OsConstants.O_RDONLY.toLong(), 0, error) } ?: return false
         try {
             file.markSpeculative()
             val size = file.getSize(error)

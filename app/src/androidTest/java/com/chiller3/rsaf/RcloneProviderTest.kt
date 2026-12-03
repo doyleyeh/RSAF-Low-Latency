@@ -14,6 +14,7 @@ import android.system.OsConstants
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.chiller3.rsaf.binding.rcbridge.Rcbridge
+import com.chiller3.rsaf.rclone.ImagePrefetch
 import com.chiller3.rsaf.rclone.PerformanceController
 import com.chiller3.rsaf.rclone.RcloneProvider
 import com.chiller3.rsaf.rclone.RcloneRpc
@@ -37,7 +38,9 @@ import java.time.Duration
 import java.time.Instant
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.write
 import kotlin.reflect.KMutableProperty0
 
 @RunWith(AndroidJUnit4::class)
@@ -213,6 +216,40 @@ class RcloneProviderTest {
         RcloneRpc.setRemoteConfig(remote, RcloneRpc.RemoteConfig(prefetchWithStockWrites = false))
         assertEquals("false", RcloneRpc.remoteConfigsRaw.getValue(remote)[key])
         assertEquals(false, RcloneRpc.remoteConfigs.getValue(remote).prefetchWithStockWrites)
+    }
+
+    @Test
+    fun queuedPrefetchRechecksRemoteAccessBeforeOpening() {
+        File(rootDir, "marker").writeText("ok")
+        val uri = docUriFromRoot("marker")
+        val resolver = appContext.contentResolver
+        fun canOpen() = ImagePrefetch.openIfAccessible(remote, { true }) { true } == true
+        assertTrue(canOpen())
+
+        val pending = FutureTask { canOpen() }
+        val worker = Thread(pending)
+        val lock = PerformanceController.providerLock
+        lock.write {
+            worker.start()
+            retryTimeout(5_000) { assertTrue(lock.hasQueuedThread(worker)) }
+            RcloneRpc.setRemoteConfig(remote, RcloneRpc.RemoteConfig(hardBlocked = true))
+        }
+        assertFalse(pending.get(5, TimeUnit.SECONDS))
+        assertThrows(SecurityException::class.java) { resolver.openFileDescriptor(uri, "r")?.close() }
+
+        RcloneRpc.setRemoteConfig(remote, RcloneRpc.RemoteConfig(hardBlocked = false, softBlocked = true))
+        withValue(prefs::requireAuth, true) {
+            val wasLocked = AppLock.isLocked
+            try {
+                AppLock.onAuthSuccess()
+                assertTrue(canOpen())
+                AppLock.onLock()
+                assertFalse(canOpen())
+                assertThrows(FileNotFoundException::class.java) { resolver.openFileDescriptor(uri, "r")?.close() }
+            } finally {
+                if (!wasLocked) AppLock.onAuthSuccess()
+            }
+        }
     }
 
     @After

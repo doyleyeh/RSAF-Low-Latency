@@ -36,7 +36,7 @@ object AppLock {
     private lateinit var appContext: Context
     @SuppressLint("StaticFieldLeak")
     private lateinit var prefs: Preferences
-    private var state: State = State.Locked
+    @Volatile private var state: State = State.Locked
         set(s) {
             Log.d(TAG, "State changed: $s")
             field = s

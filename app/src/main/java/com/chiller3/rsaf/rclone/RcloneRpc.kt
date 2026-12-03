@@ -9,6 +9,7 @@ import com.chiller3.rsaf.binding.rcbridge.Rcbridge
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import kotlin.concurrent.write
 
 object RcloneRpc {
     private const val CUSTOM_OPT_PREFIX = "rsaf:"
@@ -594,7 +595,7 @@ object RcloneRpc {
                     (performanceDisabled != true || prefetchWithStockWrites == true)
     }
 
-    fun setRemoteConfig(remote: String, config: RemoteConfig) {
+    fun setRemoteConfig(remote: String, config: RemoteConfig) = PerformanceController.providerLock.write {
         val updates = mutableMapOf<String, String?>()
 
         // Explicitly unset any legacy keys and keys that are going to be changed by this operation.
