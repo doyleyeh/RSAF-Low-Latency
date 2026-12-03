@@ -1,0 +1,681 @@
+diff --git a/backend/drive/reader_backup.go b/backend/drive/reader_backup.go
+index 5b170e6..3a5b06f 100644
+--- a/backend/drive/reader_backup.go
++++ b/backend/drive/reader_backup.go
+@@ -103,7 +103,7 @@ func (f *Fs) matchesReaderBase(ctx context.Context, name, expected string, old *
+ // Move the old ID to the verified root-level recovery folder, preserving its
+ // bytes, modification time and links. Replaying an acknowledged or ambiguous
+ // move recognizes the exact old ID, backup location and transaction marker.
+-func (f *Fs) parkReaderBase(ctx context.Context, base, id, name, fingerprint, folder string, version int64) (bool, error) {
++func (f *Fs) parkReaderBase(ctx context.Context, base, id, name, fingerprint, folder string, version int64, shape readerGuardShape) (bool, error) {
+ 	old, err := f.reservationInfo(ctx, base)
+ 	if errors.Is(err, fs.ErrorObjectNotFound) {
+ 		return false, nil
+@@ -121,7 +121,7 @@ func (f *Fs) parkReaderBase(ctx context.Context, base, id, name, fingerprint, fo
+ 		return true, nil
+ 	}
+ 	if version <= 0 || old.Version != version || f.requireCommitLocation(ctx, name, base, old) != nil ||
+-		!f.matchesReaderBase(ctx, name, fingerprint, old) || strongValidator(old) == "" {
++		!f.matchesReaderBase(ctx, name, fingerprint, old) {
+ 		return false, nil
+ 	}
+ 	if err = f.SafeCheckName(ctx, base, name); err != nil {
+@@ -129,10 +129,11 @@ func (f *Fs) parkReaderBase(ctx context.Context, base, id, name, fingerprint, fo
+ 	}
+ 	update := &driveapi.File{Name: backup, ModifiedTime: old.ModifiedTime,
+ 		AppProperties: map[string]string{backupForProperty: id, backupVersionProperty: strconv.FormatInt(version, 10)}}
+-	call := f.svc.Files.Update(base, update).AddParents(folder).RemoveParents(old.Parents[0]).
+-		Fields(reservationFields).SupportsAllDrives(true).Context(ctx)
+-	call.Header().Set("If-Match", strongValidator(old))
+-	parked, err := call.Do()
++	tag, err := f.readerTag(ctx, shape, old)
++	if err != nil || tag == "" {
++		return false, err
++	}
++	parked, err := f.readerMetaPatch(ctx, shape, old, update, folder, old.Parents[0], tag)
+ 	if staleBackupWrite(err) {
+ 		return false, nil
+ 	}
+@@ -210,14 +211,14 @@ func (f *Fs) SafeBackupReplace(ctx context.Context, base, id, name, fingerprint
+ 	}
+ 	// The staged file remains untouched while a separate synthetic object
+ 	// establishes that this account rejects stale parent-changing requests.
+-	if strongValidator(saved) == "" || saved.Version <= 0 {
++	if saved.Version <= 0 {
+ 		return hold(nil)
+ 	}
+-	guarded, err := f.readerMetadataGuard(ctx, guardParents, true)
++	shape, guarded, err := f.readerGuardFor(ctx, guardParents, saved, true)
+ 	if err != nil || !guarded {
+ 		return hold(err)
+ 	}
+-	parked, err := f.parkReaderBase(ctx, base, id, name, fingerprint, folder, version)
++	parked, err := f.parkReaderBase(ctx, base, id, name, fingerprint, folder, version, shape)
+ 	if err != nil || !parked {
+ 		return hold(err)
+ 	}
+@@ -229,10 +230,11 @@ func (f *Fs) SafeBackupReplace(ctx context.Context, base, id, name, fingerprint
+ 	// check cannot have its bytes or name replaced. Final uniqueness is checked.
+ 	publish := &driveapi.File{Name: f.opt.Enc.FromStandardName(leaf), ModifiedTime: saved.ModifiedTime,
+ 		AppProperties: map[string]string{promotedFromProperty: base}}
+-	call := f.svc.Files.Update(id, publish).AddParents(actualID(parent)).RemoveParents(folder).
+-		Fields(reservationFields).SupportsAllDrives(true).Context(ctx)
+-	call.Header().Set("If-Match", strongValidator(saved))
+-	promoted, err := call.Do()
++	tag, err := f.readerTag(ctx, shape, saved)
++	if err != nil || tag == "" {
++		return hold(err)
++	}
++	promoted, err := f.readerMetaPatch(ctx, shape, saved, publish, actualID(parent), folder, tag)
+ 	if err != nil {
+ 		return nil, true, err
+ 	}
+@@ -245,3 +247,30 @@ func (f *Fs) SafeBackupReplace(ctx context.Context, base, id, name, fingerprint
+ 	o, err := f.newObjectWithInfo(ctx, name, promoted)
+ 	return o, false, err
+ }
++
++// Park a confirmed previous source only after the caller has verified the
++// separate final object. The backup keeps this exact source ID and revision.
++func (f *Fs) ParkPreservedReaderSource(ctx context.Context, sourceID, finalID, sourceName, fingerprint string, version int64) (bool, error) {
++	if sourceID == "" || finalID == "" || sourceID == finalID || isShortcutID(sourceID) || isShortcutID(finalID) || version <= 0 || fingerprint == "" {
++		return false, nil
++	}
++	old, err := f.reservationInfo(ctx, sourceID)
++	if errors.Is(err, fs.ErrorObjectNotFound) {
++		return false, nil
++	}
++	if err != nil {
++		return false, err
++	}
++	if old.Version != version || f.requireCommitLocation(ctx, sourceName, sourceID, old) != nil || !f.matchesReaderBase(ctx, sourceName, fingerprint, old) {
++		return false, nil
++	}
++	folder, err := f.recoveryFolder(ctx)
++	if err != nil || folder == "" {
++		return false, err
++	}
++	shape, ok, err := f.readerGuardFor(ctx, guardParents, old, true)
++	if err != nil || !ok {
++		return false, err
++	}
++	return f.parkReaderBase(ctx, sourceID, finalID, sourceName, fingerprint, folder, version, shape)
++}
+diff --git a/backend/drive/reader_backup_test.go b/backend/drive/reader_backup_test.go
+index ff0c365..84103e2 100644
+--- a/backend/drive/reader_backup_test.go
++++ b/backend/drive/reader_backup_test.go
+@@ -15,11 +15,12 @@ import (
+ 	"github.com/rclone/rclone/fstest/mockobject"
+ 	"github.com/rclone/rclone/lib/dircache"
+ 	"github.com/stretchr/testify/require"
++	drive2 "google.golang.org/api/drive/v2"
+ 	driveapi "google.golang.org/api/drive/v3"
+ )
+ 
+ func TestGuardedReaderBackup(t *testing.T) {
+-	for _, tc := range []string{"replace", "same bytes newer revision", "ignored guard", "ignored parent move guard", "ignored reservation park only", "missing validator", "foreign recovery folder",
++	for _, tc := range []string{"v2 unsupported properties", "v2 name without property updates", "v2 endpoint unavailable", "v2 preserved source", "v2 stale preserved source", "v2 filename only", "v2 accepted", "v2 ignored", "v2 inconsistent version", "v2 concurrent edit", "v2 weak tag", "replace", "same bytes newer revision", "ignored guard", "ignored parent move guard", "ignored reservation park only", "missing validator", "foreign recovery folder",
+ 		"edit during park", "occupant after park", "lose park response", "lose promote response", "interrupted start", "interrupted verified", "interrupted then ignores stale", "all attempts interrupted"} {
+ 		t.Run(tc, func(t *testing.T) {
+ 			const name = "Gallery/.ehviewer"
+@@ -57,9 +58,72 @@ func TestGuardedReaderBackup(t *testing.T) {
+ 				}
+ 			}
+ 			injected := false
++			isV2 := strings.HasPrefix(tc, "v2 ")
++			v2Mutations := 0
+ 			f := newPermissionTestFs(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 				w.Header().Set("Content-Type", "application/json")
+ 				id := path.Base(r.URL.Path)
++				if strings.Contains(r.URL.Path, "/drive/v2/") {
++					v := rows[id]
++					if tc == "v2 endpoint unavailable" {
++						http.Error(w, "unsupported legacy route", 400)
++						return
++					}
++					if v == nil {
++						http.NotFound(w, r)
++						return
++					}
++					tag := func() string { return fmt.Sprintf("\"v2-%d\"", v.Version) }
++					if r.Method == http.MethodPatch {
++						if tc == "v2 concurrent edit" && id == old.Id {
++							v.Version++
++							v.Md5Checksum = "independent"
++							injected = true
++						}
++						if tc != "v2 ignored" && r.Header.Get("If-Match") != tag() {
++							http.Error(w, "stale", 412)
++							return
++						}
++						var u drive2.File
++						require.NoError(t, json.NewDecoder(r.Body).Decode(&u))
++						if len(u.Properties) > 0 && (tc == "v2 unsupported properties" || tc == "v2 name without property updates") {
++							http.Error(w, "use the properties endpoint", 400)
++							return
++						}
++						if u.Title != "" {
++							v.Name = u.Title
++						}
++						if parent := r.URL.Query().Get("addParents"); parent != "" {
++							require.Equal(t, v.Parents[0], r.URL.Query().Get("removeParents"))
++							v.Parents = []string{parent}
++						}
++						for _, p := range u.Properties {
++							require.Equal(t, "PRIVATE", p.Visibility)
++							v.AppProperties[p.Key] = p.Value
++						}
++						v.Version++
++						if id == old.Id || id == newFile.Id {
++							v2Mutations++
++						}
++					}
++					o := drive2.File{Id: id, Title: v.Name, Version: v.Version, Etag: tag(), FileSize: v.Size, Md5Checksum: v.Md5Checksum, ModifiedDate: v.ModifiedTime, MimeType: v.MimeType, Labels: &drive2.FileLabels{Trashed: v.Trashed}, Parents: []*drive2.ParentReference{{Id: v.Parents[0]}}}
++					for k, x := range v.AppProperties {
++						o.Properties = append(o.Properties, &drive2.Property{Key: k, Value: x, Visibility: "PRIVATE"})
++					}
++					if tc == "v2 inconsistent version" && id == old.Id {
++						o.Version++
++					}
++					if tc == "v2 weak tag" {
++						o.Etag = "W/" + o.Etag
++					}
++					_ = json.NewEncoder(w).Encode(o)
++					return
++				}
++				if isV2 && r.Method == http.MethodPatch && (id == old.Id || id == newFile.Id) {
++					t.Errorf("user ID received cross-version v3 update")
++					http.Error(w, "wrong route", 400)
++					return
++				}
+ 				if id == "generateIds" {
+ 					json.NewEncoder(w).Encode(map[string]any{"ids": []string{fmt.Sprintf("control-%d", len(rows))}})
+ 					return
+@@ -132,11 +196,15 @@ func TestGuardedReaderBackup(t *testing.T) {
+ 						return
+ 					}
+ 				}
+-				if tc != "missing validator" {
++				if tc != "missing validator" && !isV2 {
+ 					w.Header().Set("ETag", tag())
+ 				}
+ 				_ = json.NewEncoder(w).Encode(row)
+ 			}))
++			if isV2 {
++				f.svc.BasePath += "drive/v3/"
++				f.client = http.DefaultClient
++			}
+ 			f.dirResourceKeys = new(sync.Map)
+ 			f.rootFolderID = "root-id"
+ 			f.dirCache = dircache.New("", "root-id", f)
+@@ -191,6 +259,32 @@ func TestGuardedReaderBackup(t *testing.T) {
+ 			o, err := f.newObjectWithInfo(ctx, name, old)
+ 			require.NoError(t, err)
+ 			fp := fs.Fingerprint(ctx, o, false)
++			if tc == "v2 preserved source" || tc == "v2 stale preserved source" {
++				revision := int64(1)
++				if tc == "v2 stale preserved source" {
++					revision++
++				}
++				parked, err := f.ParkPreservedReaderSource(ctx, old.Id, "verified-final", name, fp, revision)
++				require.NoError(t, err)
++				require.Equal(t, tc == "v2 preserved source", parked)
++				if parked {
++					require.Equal(t, folder.Id, old.Parents[0])
++					require.Equal(t, "verified-final", old.AppProperties[backupForProperty])
++					require.Equal(t, 1, v2Mutations)
++				} else {
++					require.Zero(t, v2Mutations)
++					require.Equal(t, "library", old.Parents[0])
++				}
++				return
++			}
++			if tc == "v2 filename only" || tc == "v2 name without property updates" {
++				payload := mockobject.New(name).WithContent([]byte("v1"), mockobject.SeekModeNone)
++				_, err := f.SafeMoveVerifiedReader(ctx, old.Id, name, "Gallery/new-name", payload, old.Version)
++				require.NoError(t, err)
++				require.Equal(t, "new-name", old.Name)
++				require.Equal(t, 1, v2Mutations)
++				return
++			}
+ 			if tc == "same bytes newer revision" {
+ 				old.Version++
+ 			}
+@@ -210,8 +304,15 @@ func TestGuardedReaderBackup(t *testing.T) {
+ 			}
+ 			require.NoError(t, err)
+ 			require.NotNil(t, result)
+-			finished := tc == "replace" || strings.HasPrefix(tc, "lose ")
++			finished := tc == "v2 accepted" || tc == "replace" || strings.HasPrefix(tc, "lose ")
+ 			require.Equal(t, !finished, conflict)
++			if isV2 {
++				if finished {
++					require.Equal(t, 2, v2Mutations)
++				} else {
++					require.Zero(t, v2Mutations)
++				}
++			}
+ 			require.Equal(t, fmt.Sprintf("%x", md5.Sum([]byte("v2"))), newFile.Md5Checksum)
+ 			if finished {
+ 				require.Equal(t, ".ehviewer", newFile.Name)
+diff --git a/backend/drive/reader_metadata_guard.go b/backend/drive/reader_metadata_guard.go
+index b3e6a5b..7b605e7 100644
+--- a/backend/drive/reader_metadata_guard.go
++++ b/backend/drive/reader_metadata_guard.go
+@@ -19,6 +19,8 @@ const (
+ 	guardName readerGuardShape = iota
+ 	guardParents
+ 	guardReservationPark
++	guardV2Name
++	guardV2Parents
+ 	guardShapeCount
+ )
+ 
+@@ -67,7 +69,7 @@ func (f *Fs) calibrateReaderMetadata(ctx context.Context, shape readerGuardShape
+ 	var err error
+ 	origDir, destDir := readerRecoveryDir, readerRecoveryDir
+ 	dest := folder
+-	if shape == guardParents {
++	if shape.parents() {
+ 		destDir = path.Join(readerRecoveryDir, ".rsaf-condition-tests")
+ 		dest, err = f.readerOwnedFolder(ctx, destDir)
+ 		if err != nil || dest == "" || dest == folder {
+@@ -75,11 +77,14 @@ func (f *Fs) calibrateReaderMetadata(ctx context.Context, shape readerGuardShape
+ 		}
+ 	}
+ 	kind := "rename"
+-	if shape == guardParents {
++	if shape.parents() {
+ 		kind = "move"
+ 	} else if shape == guardReservationPark {
+ 		kind = "empty-park"
+ 	}
++	if shape.v2() {
++		kind = "v2-" + kind
++	}
+ 	prefix := ".rsaf-condition-" + kind + "-"
+ 	cert := func(id string) string {
+ 		return digestString(strings.Join([]string{guardPassedProperty, f.svc.BasePath, f.rootFolderID, f.opt.TeamDriveID, folder, dest, kind, id}, "\x00"))
+@@ -151,18 +156,31 @@ func (f *Fs) calibrateReaderMetadata(ctx context.Context, shape readerGuardShape
+ 	known := func(v *driveapi.File, name, parent string) bool {
+ 		return matchesCommitLocation(v, id, name, parent) && v.Size == 0 && v.MimeType == probeMime && v.AppProperties[metadataProbeProperty] == id
+ 	}
+-	if !known(first, meta.Name, folder) || strongValidator(first) == "" || first.Version <= 0 {
++	if !known(first, meta.Name, folder) || first.Version <= 0 {
++		return false, nil
++	}
++	firstTag, err := f.readerTag(ctx, shape, first)
++	if err != nil {
++		return false, err
++	}
++	if firstTag == "" {
+ 
+ 		return false, nil
+ 	}
+ 	// Change private metadata to obtain a newer real validator. This setup
+ 	// request cannot change anybody's filename, parent, timestamp, or contents.
++	// Only add private bookkeeping to this freshly created calibration object.
++	// V2 deployments can support title changes without supporting properties
++	// inside files.patch. Test each user-data request shape independently.
+ 	next, err := f.reservationMetadata(ctx, id, &driveapi.File{AppProperties: map[string]string{"rsafGuardSequence": strconv.FormatInt(first.Version, 10)}}, strongValidator(first))
+ 	if err != nil {
+ 		return false, err
+ 	}
+-	tag := strongValidator(next)
+-	if !known(next, meta.Name, folder) || next.Version <= first.Version || tag == "" || tag == strongValidator(first) {
++	tag, err := f.readerTag(ctx, shape, next)
++	if err != nil {
++		return false, err
++	}
++	if !known(next, meta.Name, folder) || next.Version <= first.Version || tag == "" || tag == firstTag {
+ 
+ 		return false, nil
+ 	}
+@@ -171,21 +189,23 @@ func (f *Fs) calibrateReaderMetadata(ctx context.Context, shape readerGuardShape
+ 		if shape == guardReservationPark {
+ 			change.AppProperties = map[string]string{promotionProperty: id}
+ 		}
+-		call := f.svc.Files.Update(id, change).Fields(reservationFields).SupportsAllDrives(true).Context(ctx)
+-		if shape == guardParents {
++		var add, remove string
++		if shape.parents() {
+ 			change.ModifiedTime = next.ModifiedTime
+ 			change.AppProperties = map[string]string{"rsafGuardSequence": strconv.FormatInt(next.Version, 10)}
+-			call = call.AddParents(dest).RemoveParents(folder)
++			add, remove = dest, folder
+ 		}
+-		call.Header().Set("If-Match", etag)
+-		return call.Do()
++		return f.readerMetaPatch(ctx, shape, next, change, add, remove, etag)
+ 	}
+-	_, err = update("unsupported", strongValidator(first))
++	_, err = update("unsupported", firstTag)
+ 	if err == nil {
+ 
+ 		return false, nil
+ 	}
+ 	if !staleBackupWrite(err) {
++		if shape.v2() && errors.Is(err, errReaderV2Marker) {
++			return false, nil
++		}
+ 		var status *googleapi.Error
+ 		if errors.As(err, &status) && (status.Code == http.StatusForbidden || status.Code == http.StatusBadRequest) {
+ 
+@@ -194,10 +214,17 @@ func (f *Fs) calibrateReaderMetadata(ctx context.Context, shape readerGuardShape
+ 		return false, err
+ 	}
+ 	v, err := update("verified", tag)
++	if shape.v2() && (v2ReadUnavailable(err) || errors.Is(err, errReaderV2Marker)) {
++		return false, nil
++	}
++	if err != nil {
++		return false, err
++	}
++	verifiedTag, err := f.readerTag(ctx, shape, v)
+ 	if err != nil {
+ 		return false, err
+ 	}
+-	if !known(v, leaf+"verified", dest) || v.Version <= next.Version || strongValidator(v) == "" {
++	if !known(v, leaf+"verified", dest) || v.Version <= next.Version || verifiedTag == "" {
+ 		return false, nil
+ 	}
+ 	// A terminal pathname alone is insufficient evidence (an external rename
+diff --git a/backend/drive/reader_retire_dir.go b/backend/drive/reader_retire_dir.go
+index 997d739..84b5fbb 100644
+--- a/backend/drive/reader_retire_dir.go
++++ b/backend/drive/reader_retire_dir.go
+@@ -122,15 +122,16 @@ func (f *Fs) readerInventory(ctx context.Context, dir string, expected, ids map[
+ 	sort.Strings(identities)
+ 	return digestString(strings.Join(identities, "\x00")), nil
+ }
+-func (f *Fs) moveReaderDir(ctx context.Context, v *driveapi.File, toParent, toName, marker, children string) (*driveapi.File, error) {
+-	tag := strongValidator(v)
++func (f *Fs) moveReaderDir(ctx context.Context, v *driveapi.File, toParent, toName, marker, children string, shape readerGuardShape) (*driveapi.File, error) {
++	tag, err := f.readerTag(ctx, shape, v)
++	if err != nil {
++		return nil, err
++	}
+ 	if tag == "" || v.Version <= 0 || len(v.Parents) != 1 {
+ 		return nil, readerCleanupReview("reader directory lacks an immutable revision validator")
+ 	}
+ 	change := &driveapi.File{Name: f.opt.Enc.FromStandardName(toName), ModifiedTime: v.ModifiedTime, AppProperties: map[string]string{retiredDirectoryProperty: marker, retiredChildrenProperty: children}}
+-	call := f.svc.Files.Update(v.Id, change).AddParents(toParent).RemoveParents(v.Parents[0]).Fields(reservationFields).SupportsAllDrives(true).Context(ctx)
+-	call.Header().Set("If-Match", tag)
+-	result, err := call.Do()
++	result, err := f.readerMetaPatch(ctx, shape, v, change, toParent, v.Parents[0], tag)
+ 	if staleBackupWrite(err) {
+ 		return nil, readerCleanupReview("reader directory changed during its conditional move")
+ 	}
+@@ -202,7 +203,7 @@ func (f *Fs) RetireReaderDir(ctx context.Context, name, directoryID string, expe
+ 		if matches == "" {
+ 			return readerCleanupReview("reader directory contents have changed")
+ 		}
+-		ok, err := f.readerMetadataGuard(ctx, guardParents, true)
++		shape, ok, err := f.readerGuardFor(ctx, guardParents, original, true)
+ 		if err != nil {
+ 			return err
+ 		}
+@@ -217,7 +218,7 @@ func (f *Fs) RetireReaderDir(ctx context.Context, name, directoryID string, expe
+ 		if now != parent {
+ 			return readerCleanupReview("reader source parent changed")
+ 		}
+-		original, err = f.moveReaderDir(ctx, original, folder, backup, marker, matches)
++		original, err = f.moveReaderDir(ctx, original, folder, backup, marker, matches, shape)
+ 		if err != nil {
+ 			return err
+ 		}
+@@ -273,14 +274,14 @@ func (f *Fs) RetireReaderDir(ctx context.Context, name, directoryID string, expe
+ 	if now != parent {
+ 		return readerCleanupReview("reader directory preserved in recovery; original parent changed")
+ 	}
+-	ok, err := f.readerMetadataGuard(ctx, guardParents, true)
++	shape, ok, err := f.readerGuardFor(ctx, guardParents, current, true)
+ 	if err != nil {
+ 		return err
+ 	}
+ 	if !ok {
+ 		return readerCleanupReview("reader directory preserved in recovery; conditional restoration unavailable")
+ 	}
+-	restored, err := f.moveReaderDir(ctx, current, parent, leaf, marker, current.AppProperties[retiredChildrenProperty])
++	restored, err := f.moveReaderDir(ctx, current, parent, leaf, marker, current.AppProperties[retiredChildrenProperty], shape)
+ 	if err != nil {
+ 		return err
+ 	}
+diff --git a/backend/drive/reader_v2_guard.go b/backend/drive/reader_v2_guard.go
+new file mode 100644
+index 0000000..ffa22e8
+--- /dev/null
++++ b/backend/drive/reader_v2_guard.go
+@@ -0,0 +1,203 @@
++package drive
++
++import (
++	"context"
++	"errors"
++	"net/http"
++	"strings"
++	"time"
++
++	drive2 "google.golang.org/api/drive/v2"
++	driveapi "google.golang.org/api/drive/v3"
++	"google.golang.org/api/googleapi"
++	"google.golang.org/api/option"
++)
++
++const readerV2Fields = "id,title,version,etag,mimeType,fileSize,md5Checksum,modifiedDate,parents(id),labels(trashed),properties(key,value,visibility)"
++
++func (s readerGuardShape) v2() bool      { return s == guardV2Name || s == guardV2Parents }
++func (s readerGuardShape) parents() bool { return s == guardParents || s == guardV2Parents }
++
++// Derive the v2 endpoint from the configured v3 origin, including for loopback
++// providers. Never use the default Google endpoint with a rebound v3 service.
++func (f *Fs) readerV2(ctx context.Context) (*drive2.Service, error) {
++	if f.client == nil || f.svc == nil || !strings.HasSuffix(f.svc.BasePath, "/drive/v3/") {
++		return nil, nil
++	}
++	endpoint := strings.TrimSuffix(f.svc.BasePath, "/drive/v3/") + "/drive/v2/"
++	return drive2.NewService(ctx, option.WithHTTPClient(f.client), option.WithEndpoint(endpoint))
++}
++
++func sameReaderV2File(a *driveapi.File, b *drive2.File) bool {
++	if a == nil || b == nil || b.Labels == nil || a.Trashed || b.Labels.Trashed {
++		return false
++	}
++	if a.Id == "" || a.Id != b.Id || a.Version <= 0 || a.Version != b.Version || a.Name != b.Title || a.MimeType != b.MimeType {
++		return false
++	}
++	if len(a.Parents) != 1 || len(b.Parents) != 1 || b.Parents[0] == nil || a.Parents[0] != b.Parents[0].Id {
++		return false
++	}
++	if a.Size != b.FileSize || !strings.EqualFold(a.Md5Checksum, b.Md5Checksum) || (a.Size > 0 && a.Md5Checksum == "") {
++		return false
++	}
++	x, e1 := time.Parse(time.RFC3339Nano, a.ModifiedTime)
++	y, e2 := time.Parse(time.RFC3339Nano, b.ModifiedDate)
++	return e1 == nil && e2 == nil && x.Equal(y)
++}
++
++func readerV2Tag(s string) string {
++	if len(s) < 3 || s[0] != '"' || s[len(s)-1] != '"' {
++		return ""
++	}
++	for _, c := range []byte(s[1 : len(s)-1]) {
++		if c < 0x21 || c == '"' || c == 0x7f {
++			return ""
++		}
++	}
++	return s
++}
++
++var errReaderV2Marker = errors.New("Drive did not preserve the reader transaction marker")
++
++func v2ReadUnavailable(err error) bool {
++	var e *googleapi.Error
++	if !errors.As(err, &e) {
++		return false
++	}
++	switch e.Code {
++	case http.StatusBadRequest, http.StatusNotFound, http.StatusNotImplemented, http.StatusMethodNotAllowed:
++		return true
++	case http.StatusForbidden:
++		for _, reason := range e.Errors {
++			if reason.Reason == "insufficientPermissions" || reason.Reason == "accessNotConfigured" {
++				return true
++			}
++		}
++	}
++	return false
++}
++
++func (f *Fs) readerV2File(ctx context.Context, v *driveapi.File) (*drive2.Service, *drive2.File, error) {
++	svc, err := f.readerV2(ctx)
++	if svc == nil || err != nil {
++		return svc, nil, err
++	}
++	b, err := svc.Files.Get(v.Id).Fields(readerV2Fields).SupportsAllDrives(true).Context(ctx).Do()
++	if err != nil {
++		if v2ReadUnavailable(err) {
++			return svc, nil, nil
++		}
++		return svc, nil, err
++	}
++	if !sameReaderV2File(v, b) || readerV2Tag(b.Etag) == "" {
++		return svc, nil, nil
++	}
++	return svc, b, nil
++}
++
++func (f *Fs) readerTag(ctx context.Context, s readerGuardShape, v *driveapi.File) (string, error) {
++	if !s.v2() {
++		return strongValidator(v), nil
++	}
++	_, b, err := f.readerV2File(ctx, v)
++	if err != nil || b == nil {
++		return "", err
++	}
++	return b.Etag, nil
++}
++
++func (f *Fs) readerGuardFor(ctx context.Context, s readerGuardShape, v *driveapi.File, allowProbe bool) (readerGuardShape, bool, error) {
++	if strongValidator(v) != "" {
++		ok, err := f.readerMetadataGuard(ctx, s, allowProbe)
++		if ok || err != nil {
++			return s, ok, err
++		}
++	}
++	switch s {
++	case guardName:
++		s = guardV2Name
++	case guardParents:
++		s = guardV2Parents
++	default:
++		return s, false, nil
++	}
++	tag, err := f.readerTag(ctx, s, v)
++	if err != nil || tag == "" {
++		return s, false, err
++	}
++	ok, err := f.readerMetadataGuard(ctx, s, allowProbe)
++	return s, ok, err
++}
++
++// Both the calibration and the real transaction call this exact endpoint.
++// A v2 tag is only sent to v2. Re-read through v3 after a v2 PATCH, and bind
++// both responses to the same revision before reporting success to the journal.
++func (f *Fs) readerMetaPatch(ctx context.Context, s readerGuardShape, v *driveapi.File, change *driveapi.File, add, remove, tag string) (*driveapi.File, error) {
++	if tag == "" {
++		return nil, unsafeReaderRename{}
++	}
++	if !s.v2() {
++		call := f.svc.Files.Update(v.Id, change).Fields(reservationFields).SupportsAllDrives(true).Context(ctx)
++		if add != "" {
++			call = call.AddParents(add).RemoveParents(remove)
++		}
++		call.Header().Set("If-Match", tag)
++		return call.Do()
++	}
++	svc, b, err := f.readerV2File(ctx, v)
++	if err != nil {
++		return nil, err
++	}
++	if b == nil {
++		return nil, changedCommitLocation{}
++	}
++	update := &drive2.File{Title: change.Name}
++	if change.AppProperties != nil {
++		private := make(map[string]*drive2.Property)
++		for _, p := range b.Properties {
++			if p == nil || p.Key == "" || (p.Visibility != "PRIVATE" && p.Visibility != "PUBLIC") {
++				return nil, errors.New("unrecognized Drive file property")
++			}
++			item := &drive2.Property{Key: p.Key, Value: p.Value, Visibility: p.Visibility}
++			update.Properties = append(update.Properties, item)
++			if p.Visibility == "PRIVATE" {
++				private[p.Key] = item
++			}
++		}
++		for k, value := range v.AppProperties {
++			if p := private[k]; p == nil || p.Value != value {
++				return nil, changedCommitLocation{}
++			}
++		}
++		for k, value := range change.AppProperties {
++			if p := private[k]; p != nil {
++				p.Value = value
++			} else {
++				update.Properties = append(update.Properties, &drive2.Property{Key: k, Value: value, Visibility: "PRIVATE"})
++			}
++		}
++	}
++	call := svc.Files.Patch(v.Id, update).ModifiedDateBehavior("noChange").SupportsAllDrives(true).Fields(readerV2Fields).Context(ctx)
++	if add != "" {
++		call = call.AddParents(add).RemoveParents(remove)
++	}
++	call.Header().Set("If-Match", tag)
++	out, err := call.Do()
++	if err != nil {
++		return nil, err
++	}
++	current, err := f.reservationInfo(ctx, v.Id)
++	if err != nil {
++		return nil, err
++	}
++	if out.Version <= v.Version || !sameReaderV2File(current, out) {
++		return nil, changedCommitLocation{}
++	}
++	for k, value := range change.AppProperties {
++		if current.AppProperties[k] != value {
++			return nil, errReaderV2Marker
++		}
++	}
++	return current, nil
++}
+diff --git a/backend/drive/safe_retarget.go b/backend/drive/safe_retarget.go
+index f75c2a7..b383a3d 100644
+--- a/backend/drive/safe_retarget.go
++++ b/backend/drive/safe_retarget.go
+@@ -82,17 +82,18 @@ func (f *Fs) retarget(ctx context.Context, id, from, to string, payload fs.Objec
+ 	if err = f.SafeCheckName(ctx, id, from); err != nil {
+ 		return nil, err
+ 	}
+-	if strongValidator(current) == "" {
+-		return nil, unsafeReaderRename{}
+-	}
+-	guarded, err := f.readerMetadataGuard(ctx, guardName, allowProbe)
++	shape, guarded, err := f.readerGuardFor(ctx, guardName, current, allowProbe)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 	if !guarded {
+ 		return nil, unsafeReaderRename{}
+ 	}
+-	updated, err := f.reservationMetadata(ctx, id, &driveapi.File{Name: f.opt.Enc.FromStandardName(path.Base(to))}, strongValidator(current))
++	tag, err := f.readerTag(ctx, shape, current)
++	if err != nil {
++		return nil, err
++	}
++	updated, err := f.readerMetaPatch(ctx, shape, current, &driveapi.File{Name: f.opt.Enc.FromStandardName(path.Base(to))}, "", "", tag)
+ 	if err != nil {
+ 		return nil, err
+ 	}

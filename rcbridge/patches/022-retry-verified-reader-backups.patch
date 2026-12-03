@@ -1,0 +1,322 @@
+diff --git a/backend/drive/reader_backup.go b/backend/drive/reader_backup.go
+index 3a5b06f..b41d67d 100644
+--- a/backend/drive/reader_backup.go
++++ b/backend/drive/reader_backup.go
+@@ -38,6 +38,10 @@ func (f *Fs) recoveryFolder(ctx context.Context) (string, error) {
+ }
+ 
+ func (f *Fs) readerOwnedFolder(ctx context.Context, name string) (string, error) {
++	return f.findReaderOwnedFolder(ctx, name, true)
++}
++
++func (f *Fs) findReaderOwnedFolder(ctx context.Context, name string, create bool) (string, error) {
+ 	recoveryFolderCreation.Lock()
+ 	defer recoveryFolderCreation.Unlock()
+ 	ids, err := f.visibleNameIDs(ctx, name)
+@@ -45,6 +49,9 @@ func (f *Fs) readerOwnedFolder(ctx context.Context, name string) (string, error)
+ 		return "", err
+ 	}
+ 	if len(ids) == 0 {
++		if !create {
++			return "", nil
++		}
+ 		leaf, root, err := f.dirCache.FindPath(ctx, name, false)
+ 		if err != nil {
+ 			return "", err
+@@ -149,6 +156,16 @@ func (f *Fs) parkReaderBase(ctx context.Context, base, id, name, fingerprint, fo
+ // SafeBackupReplace never writes media to an existing Drive ID. The caller's
+ // durable journal identifies the original and the separately staged local bytes.
+ func (f *Fs) SafeBackupReplace(ctx context.Context, base, id, name, fingerprint string, version int64, payload fs.Object) (fs.Object, bool, error) {
++	return f.backupReplace(ctx, base, id, name, fingerprint, version, payload, false)
++}
++
++// A verified conflict may be retried after Drive gains a usable guard. A
++// missing staging object may have been deliberately removed by its owner.
++func (f *Fs) RetryReaderBackupReplace(ctx context.Context, base, id, name, fingerprint string, version int64, payload fs.Object) (fs.Object, bool, error) {
++	return f.backupReplace(ctx, base, id, name, fingerprint, version, payload, true)
++}
++
++func (f *Fs) backupReplace(ctx context.Context, base, id, name, fingerprint string, version int64, payload fs.Object, retry bool) (fs.Object, bool, error) {
+ 	if base == "" || base == id || isShortcutID(base) {
+ 		return nil, true, errors.New("invalid original reader identity")
+ 	}
+@@ -159,16 +176,22 @@ func (f *Fs) SafeBackupReplace(ctx context.Context, base, id, name, fingerprint
+ 	if sum == "" {
+ 		return nil, true, errors.New("staged reader checksum unavailable")
+ 	}
+-	folder, err := f.recoveryFolder(ctx)
++	folder, err := f.findReaderOwnedFolder(ctx, readerRecoveryDir, !retry)
+ 	if err != nil {
+ 		return nil, true, err
+ 	}
+ 	if folder == "" {
++		if retry {
++			return nil, true, nil
++		}
+ 		return nil, true, errors.New("cannot identify RSAF's Drive recovery folder")
+ 	}
+ 	stage := path.Join(readerRecoveryDir, "pending-"+id+"-"+path.Base(name))
+ 	saved, err := f.reservationInfo(ctx, id)
+ 	if errors.Is(err, fs.ErrorObjectNotFound) {
++		if retry {
++			return nil, true, nil
++		}
+ 		if _, err = f.SafeCreate(ctx, id, stage, payload); err != nil {
+ 			return nil, true, err
+ 		}
+@@ -195,6 +218,11 @@ func (f *Fs) SafeBackupReplace(ctx context.Context, base, id, name, fingerprint
+ 	if err := f.requireCommitLocation(ctx, stage, id, saved); err != nil {
+ 		return nil, true, err
+ 	}
++	// Earlier saved conflicts recorded the reserved staging ID and bytes,
++	// without a revision. Only its initial version proves it was never edited.
++	if retry && saved.Version != 1 {
++		return nil, true, nil
++	}
+ 	if err := f.SafeCheckName(ctx, id, stage); err != nil {
+ 		return nil, true, err
+ 	}
+diff --git a/backend/drive/reader_backup_test.go b/backend/drive/reader_backup_test.go
+index 84103e2..1109cc7 100644
+--- a/backend/drive/reader_backup_test.go
++++ b/backend/drive/reader_backup_test.go
+@@ -21,7 +21,8 @@ import (
+ 
+ func TestGuardedReaderBackup(t *testing.T) {
+ 	for _, tc := range []string{"v2 unsupported properties", "v2 name without property updates", "v2 endpoint unavailable", "v2 preserved source", "v2 stale preserved source", "v2 filename only", "v2 accepted", "v2 ignored", "v2 inconsistent version", "v2 concurrent edit", "v2 weak tag", "replace", "same bytes newer revision", "ignored guard", "ignored parent move guard", "ignored reservation park only", "missing validator", "foreign recovery folder",
+-		"edit during park", "occupant after park", "lose park response", "lose promote response", "interrupted start", "interrupted verified", "interrupted then ignores stale", "all attempts interrupted"} {
++		"edit during park", "occupant after park", "lose park response", "lose promote response", "interrupted start", "interrupted verified", "interrupted then ignores stale", "all attempts interrupted",
++		"v2 retry existing stage", "retry existing stage", "retry missing stage", "retry missing recovery", "retry newer stage", "retry newer base"} {
+ 		t.Run(tc, func(t *testing.T) {
+ 			const name = "Gallery/.ehviewer"
+ 			const stagedLeaf = "pending-new-.ehviewer"
+@@ -289,6 +290,36 @@ func TestGuardedReaderBackup(t *testing.T) {
+ 				old.Version++
+ 			}
+ 			payload := mockobject.New(name).WithContent([]byte("v2"), mockobject.SeekModeNone)
++			if strings.HasPrefix(tc, "retry ") || tc == "v2 retry existing stage" {
++				switch tc {
++				case "retry missing stage":
++					delete(rows, newFile.Id)
++				case "retry missing recovery":
++					delete(rows, folder.Id)
++				case "retry newer stage":
++					newFile.Version++
++				case "retry newer base":
++					old.Version++
++				}
++				result, held, err := f.RetryReaderBackupReplace(ctx, old.Id, newFile.Id, name, fp, 1, payload)
++				require.NoError(t, err)
++				require.Equal(t, tc != "retry existing stage" && tc != "v2 retry existing stage", held)
++				if !held {
++					require.NotNil(t, result)
++					require.Equal(t, []string{folder.Id}, old.Parents)
++					require.Equal(t, ".ehviewer", newFile.Name)
++				} else {
++					require.Equal(t, []string{"library"}, old.Parents)
++					require.Equal(t, stagedLeaf, newFile.Name)
++					if tc == "retry missing stage" {
++						require.NotContains(t, rows, newFile.Id)
++					}
++					if tc == "retry missing recovery" {
++						require.Len(t, rows, 3)
++					}
++				}
++				return
++			}
+ 			run := func() (fs.Object, bool, error) {
+ 				return f.SafeBackupReplace(ctx, old.Id, newFile.Id, name, fp, 1, payload)
+ 			}
+diff --git a/vfs/vfscache/reader_retry_test.go b/vfs/vfscache/reader_retry_test.go
+new file mode 100644
+index 0000000..1afe28c
+--- /dev/null
++++ b/vfs/vfscache/reader_retry_test.go
+@@ -0,0 +1,91 @@
++package vfscache
++
++import (
++	"context"
++	"path"
++	"testing"
++	"time"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/stretchr/testify/require"
++)
++
++type retryReaderFixture struct {
++	*preservedPageFixture
++	guard bool
++}
++
++func (f *retryReaderFixture) ParkPreservedReaderSource(ctx context.Context, base, finalID, name, fingerprint string, version int64) (bool, error) {
++	if !f.guard || f.ids[base] != name || f.revision != version {
++		return false, nil
++	}
++	_, err := f.SafeRetargetCreate(ctx, base, name, path.Join(".rsaf-recovery", base), nil)
++	return err == nil, err
++}
++
++func (f *retryReaderFixture) RetryReaderBackupReplace(ctx context.Context, base, id, name, fingerprint string, version int64, payload fs.Object) (fs.Object, bool, error) {
++	from := path.Join(".rsaf-recovery", "pending-"+id+"-"+path.Base(name))
++	if !f.guard || f.ids[id] != from || f.ids[base] != name || f.revision != version {
++		return nil, true, nil
++	}
++	_, err := f.SafeRetargetCreate(ctx, base, name, path.Join(".rsaf-recovery", base), nil)
++	if err != nil {
++		return nil, true, err
++	}
++	obj, err := f.SafeRetargetCreate(ctx, id, from, name, payload)
++	return obj, false, err
++}
++
++func TestScopedReaderReplaysVerifiedStageWithNewGuard(t *testing.T) {
++	for _, mode := range []string{"same filename", "resumed tmp", "scope removed", "newer original"} {
++		t.Run(mode, func(t *testing.T) {
++			ctx := context.Background()
++			name := "gallery/.ehviewer"
++			final := name
++			if mode == "resumed tmp" {
++				name, final = "gallery/001.tmp", "gallery/001.png"
++			}
++			r, c := newSafetyCache(t)
++			c.opt.SafeWriteback = true
++			c.opt.WriteBack = 1 << 50
++			f := &retryReaderFixture{preservedPageFixture: &preservedPageFixture{resumedPageFixture: &resumedPageFixture{&generationFixture{&emptyCommitFixture{replayBackend: &replayBackend{Fs: c.fremote, ids: map[string]string{"base": name}}}}}, revision: 1}}
++			c = readerFixtureCache(t, c, f)
++			c.SetReaderBackupFolders(`["gallery"]`)
++			r.WriteObject(ctx, name, "old", time.Now())
++			old, err := f.NewObject(ctx, name)
++			require.NoError(t, err)
++			i := c.Item(name)
++			require.NoError(t, i.Open(old))
++			_, err = i.WriteAt([]byte("new"), 0)
++			require.NoError(t, err)
++			require.NoError(t, i.Close(nil))
++			if final != name {
++				ok, err := c.TryRenamePending(name, final, nil)
++				require.NoError(t, err)
++				require.True(t, ok)
++			}
++			require.Error(t, i.store(ctx, nil))
++			checkObject(t, r, name, "old")
++			started := f.starts
++			recovered := newItem(c, final)
++			require.NoError(t, recovered.recoveryErr)
++			f.guard = true
++			switch mode {
++			case "scope removed":
++				c.SetReaderBackupFolders("[]")
++			case "newer original":
++				f.revision++
++			}
++			if mode == "scope removed" || mode == "newer original" {
++				require.Error(t, recovered.store(ctx, nil))
++				checkObject(t, r, name, "old")
++				return
++			}
++			require.NoError(t, recovered.store(ctx, nil))
++			checkObject(t, r, final, "new")
++			checkObject(t, r, ".rsaf-recovery/base", "old")
++			require.False(t, recovered.info.Dirty)
++			require.Equal(t, started, f.starts, "recovery must reuse the staged and final IDs")
++		})
++	}
++}
+diff --git a/vfs/vfscache/safe_write.go b/vfs/vfscache/safe_write.go
+index c6eb20d..56cf284 100644
+--- a/vfs/vfscache/safe_write.go
++++ b/vfs/vfscache/safe_write.go
+@@ -380,14 +380,34 @@ func (item *Item) commitAt(ctx context.Context, backend safeBackend, name string
+ 	base, id, fingerprint, conflict, issue, fillEmpty := item.info.BaseID, item.info.CommitID, item.info.Fingerprint, item.info.Conflict, item.info.Issue, item.info.FillEmpty
+ 	pendingEmpty := item.info.PendingEmpty
+ 	backupReplace := item.info.BackupReplace
++	baseRevision := item.info.BaseRevision
+ 	item.mu.Unlock()
+ 	verify := func(o fs.Object) bool { return matchingPayload(ctx, o, payload.Size(), sum) }
+ 	if issue == "conflict-copy" {
+-		// Reconciliation is read-only. An independent client can put the intended
+-		// bytes at the canonical path, keeping the sibling and local copy intact.
++		// Always accept an independently restored canonical file after verification.
++		// Only a selected, already-staged reader backup can retry a guarded move.
++		retryBackup := func() (fs.Object, error) {
++			b, ok := backend.(interface {
++				RetryReaderBackupReplace(context.Context, string, string, string, string, int64, fs.Object) (fs.Object, bool, error)
++			})
++			if !ok || !backupReplace || base == "" || id == "" || base == id || baseRevision <= 0 || fingerprint == "" || !item.c.CanDeferReplace(name) {
++				return nil, errSavedConflict
++			}
++			updated, held, err := b.RetryReaderBackupReplace(ctx, base, id, name, fingerprint, baseRevision, payload)
++			if err != nil {
++				return nil, err
++			}
++			if held || !verify(updated) {
++				return nil, errSavedConflict
++			}
++			if err = backend.SafeCheckName(ctx, id, name); err != nil {
++				return nil, err
++			}
++			return updated, nil
++		}
+ 		current, err := item.c.fremote.NewObject(ctx, name)
+ 		if errors.Is(err, fs.ErrorObjectNotFound) {
+-			return nil, errSavedConflict
++			return retryBackup()
+ 		}
+ 		if err != nil {
+ 			return nil, err
+@@ -405,6 +425,9 @@ func (item *Item) commitAt(ctx context.Context, backend safeBackend, name string
+ 			return nil, err
+ 		}
+ 		if !verify(fresh) {
++			if currentID.ID() == base {
++				return retryBackup()
++			}
+ 			return nil, errSavedConflict
+ 		}
+ 		return fresh, nil
+@@ -414,7 +437,7 @@ func (item *Item) commitAt(ctx context.Context, backend safeBackend, name string
+ 	}
+ 	item.mu.Lock()
+ 	base, id, fingerprint = item.info.BaseID, item.info.CommitID, item.info.Fingerprint
+-	baseRevision := item.info.BaseRevision
++	baseRevision = item.info.BaseRevision
+ 	item.mu.Unlock()
+ 	if id == "" {
+ 		current, err := item.c.fremote.NewObject(ctx, name)
+diff --git a/vfs/vfscache/separate_final.go b/vfs/vfscache/separate_final.go
+index 44a9507..96dcb04 100644
+--- a/vfs/vfscache/separate_final.go
++++ b/vfs/vfscache/separate_final.go
+@@ -163,5 +163,30 @@ func (item *Item) publishSeparateFinal(ctx context.Context, backend safeBackend,
+ 	if !matchesOriginal(ctx, source, tracked) {
+ 		return nil, changedReaderSource{}
+ 	}
++	// A previous run may have verified the final while lacking the guard
++	// needed to move the temporary original out of the reader's folder.
++	if info.PreserveSource && item.c.CanDeferReplace(from) {
++		if b, ok := backend.(interface {
++			ParkPreservedReaderSource(context.Context, string, string, string, string, int64) (bool, error)
++		}); ok {
++			parked, err := b.ParkPreservedReaderSource(ctx, tracked.BaseID, finalID, from, tracked.Fingerprint, tracked.BaseRevision)
++			if err != nil {
++				return nil, err
++			}
++			if parked {
++				verified, err := backend.SafeByID(ctx, finalID, to)
++				if err != nil {
++					return nil, err
++				}
++				if !matchingPayload(ctx, verified, payload.Size(), sum) {
++					return nil, errors.New("completed reader file changed while the temporary source was backed up")
++				}
++				if err = backend.SafeCheckName(ctx, finalID, to); err != nil {
++					return nil, err
++				}
++				return verified, nil
++			}
++		}
++	}
+ 	return nil, preservedSource{}
+ }
