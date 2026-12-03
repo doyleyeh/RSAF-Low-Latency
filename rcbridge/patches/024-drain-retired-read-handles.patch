@@ -1,0 +1,98 @@
+diff --git a/vfs/vfs.go b/vfs/vfs.go
+--- a/vfs/vfs.go
++++ b/vfs/vfs.go
+@@ -399,6 +399,7 @@
+ func (vfs *VFS) shutdownCache() {
+ 	if vfs.cancelCache != nil {
+ 		vfs.cancelCache()
++		vfs.cache.WaitForReadShutdown()
+ 		vfs.cancelCache = nil
+ 	}
+ }
+diff --git a/vfs/vfscache/cache.go b/vfs/vfscache/cache.go
+--- a/vfs/vfscache/cache.go
++++ b/vfs/vfscache/cache.go
+@@ -41,6 +41,8 @@
+ 
+ // Cache opened files
+ type Cache struct {
++	readGraces          sync.Map // *Item with a pending or running read-close callback
++	cleanerDone         chan struct{}
+ 	readerBackupFolders atomic.Pointer[[]string]
+ 	renameSources       sync.Map // logically removed source path -> item that still needs it
+ 	recoveredRenameDirs []string // populated during initial replay, before New returns
+@@ -158,9 +160,35 @@
+ 	c.kick = make(chan struct{}, 1)
+ 	c.cond = sync.Cond{L: &c.mu}
+ 
+-	go c.cleaner(ctx)
++	c.cleanerDone = make(chan struct{})
++	go func() {
++		defer close(c.cleanerDone)
++		c.cleaner(ctx)
++	}()
+ 
+ 	return c, nil
++}
++
++// WaitForReadShutdown retires background cache access after cancellation, before
++// a replacement VFS may reuse the same data and journal paths. A removed cache
++// entry can still own a close timer, so track callbacks separately from c.item.
++func (c *Cache) WaitForReadShutdown() {
++	<-c.cleanerDone
++	c.readGraces.Range(func(key, _ any) bool {
++		item := key.(*Item)
++		item.mu.Lock()
++		if item.graceTimer != nil {
++			item.graceTimer.Stop()
++			item.closeAfterGraceLocked()
++		}
++		// An already running callback drops item.mu to join its downloaders.
++		closing := item.closing
++		item.mu.Unlock()
++		if closing != nil {
++			<-closing
++		}
++		return true
++	})
+ }
+ 
+ // Stats returns info about the Cache
+diff --git a/vfs/vfscache/item.go b/vfs/vfscache/item.go
+--- a/vfs/vfscache/item.go
++++ b/vfs/vfscache/item.go
+@@ -625,6 +625,7 @@
+ 	if item.graceTimer != nil {
+ 		item.graceTimer.Stop()
+ 		item.graceTimer = nil
++		item.c.readGraces.Delete(item)
+ 		// If the cache file still exists, reuse fd and downloaders.
+ 		// _checkObject (called above) may have removed the cache
+ 		// file if the remote fingerprint changed (e.g. modtime
+@@ -828,6 +829,7 @@
+ 	// dirty files need immediate close so writeback can proceed)
+ 	gracePeriod := time.Duration(item.c.opt.HandleCaching)
+ 	if gracePeriod > 0 && !item.info.Dirty {
++		item.c.readGraces.Store(item, struct{}{})
+ 		item.graceTimer = time.AfterFunc(gracePeriod, item.closeAfterGrace)
+ 		return nil
+ 	}
+@@ -844,6 +846,10 @@
+ 	item.mu.Lock()
+ 	defer item.mu.Unlock()
+ 
++	item.closeAfterGraceLocked()
++}
++
++func (item *Item) closeAfterGraceLocked() {
+ 	// Someone re-opened, another timer took over, or a reset
+ 	// already cancelled the grace timer and cleaned up.
+ 	if item.opens > 0 || item.graceTimer == nil {
+@@ -860,6 +866,7 @@
+ 	// recovered above, leaving item.closing open would block every later
+ 	// open of this file forever.
+ 	defer func() {
++		item.c.readGraces.Delete(item)
+ 		close(item.closing)
+ 		item.closing = nil
+ 	}()

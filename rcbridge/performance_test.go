@@ -164,6 +164,57 @@ func TestStockDrivePrefetchRespectsOptionsAndActiveHandles(t *testing.T) {
 	require.False(t, RbPerformanceCanPrefetch(remote+"page"))
 }
 
+func TestRetiredReadCacheCannotOverwriteNewWriterJournal(t *testing.T) {
+	storageTestConfig(t)
+	const section, remote = "GraceDrive", "GraceDrive:"
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "page"), []byte("original"), 0600))
+	backend, err := fs.NewFs(context.Background(), dir)
+	require.NoError(t, err)
+	cache.Put(remote, backend)
+	config.Data().SetValue(section, "type", "drive")
+	config.Data().SetValue(section, rsafVfsPrefix+"vfs_handle_caching", "1s")
+	var fault RbError
+	old, err := getVfs(remote)
+	require.NoError(t, err)
+	reader := RbDocOpen(remote+"page", os.O_RDONLY, 0, &fault)
+	require.NotNil(t, reader)
+	buf := make([]byte, 8)
+	require.Equal(t, len(buf), reader.ReadAt(buf, len(buf), 0, &fault))
+	require.True(t, reader.Close(&fault))
+	require.False(t, instanceBusy(remote, old), "a clean read grace is not a pending edit")
+
+	specMu.Lock()
+	previous := performance
+	performance.ReadAheadBytes++
+	specMu.Unlock()
+	t.Cleanup(func() { specMu.Lock(); performance = previous; specMu.Unlock() })
+	next, err := getVfs(remote)
+	require.NoError(t, err)
+	require.NotSame(t, old, next)
+	require.Equal(t, old.DataCache().DataRoot(), next.DataCache().DataRoot())
+	writer := RbDocOpen(remote+"page", os.O_RDWR|os.O_TRUNC, 0, &fault)
+	require.NotNil(t, writer)
+	defer writer.Close(&fault)
+	data := []byte("new acknowledged generation")
+	require.Equal(t, len(data), writer.WriteAt(data, len(data), 0, &fault))
+	require.True(t, writer.Flush(&fault))
+	rel, err := filepath.Rel(filepath.Join(config.GetCacheDir(), "vfs"), next.DataCache().DataRoot())
+	require.NoError(t, err)
+	assertJournal := func() {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(config.GetCacheDir(), "vfsMeta", rel, "page"))
+		require.NoError(t, err)
+		var journal vfscache.Info
+		require.NoError(t, json.Unmarshal(raw, &journal))
+		require.True(t, journal.Dirty && journal.WriterOpen)
+		require.EqualValues(t, len(data), journal.Size)
+	}
+	assertJournal()
+	time.Sleep(1100 * time.Millisecond)
+	assertJournal()
+}
+
 func TestPendingLocalUploadBlocksRebindingAndCleanup(t *testing.T) {
 	root := t.TempDir()
 	old := config.GetCacheDir()
