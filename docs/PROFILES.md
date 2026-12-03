@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Performance and cache settings
 
-Open **Settings → Performance and cache**, choose a preset, edit any values, and tap **Apply profile**. The **Use Drive performance profile** switch applies the preset’s file I/O settings to a direct Drive remote. A direct Drive remote using stock uploads can opt into image prefetch separately. Other opted-out remotes, aliases, crypt wrappers and other backends use their own VFS I/O settings. [Implementation](../app/src/main/java/com/chiller3/rsaf/rclone/PerformanceOptions.kt)
+On the RSAF home screen, open **Configuration → Performance and cache**, choose a preset, edit any values, and tap **Apply profile**. The **Use Drive performance profile** switch applies the preset’s file I/O settings to a direct Drive remote. A direct Drive remote using stock uploads can opt into image prefetch separately. Other opted-out remotes, aliases, crypt wrappers and other backends use their own VFS I/O settings. [Implementation](../app/src/main/java/com/chiller3/rsaf/rclone/PerformanceOptions.kt)
 
 | setting | Balanced | Low Latency | Storage Saver | allowed |
 |---|---:|---:|---:|---|
