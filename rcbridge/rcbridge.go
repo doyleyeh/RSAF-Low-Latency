@@ -48,6 +48,7 @@ import (
 	"github.com/rclone/rclone/lib/oauthutil"
 	"github.com/rclone/rclone/librclone/librclone"
 	"github.com/rclone/rclone/vfs"
+	"github.com/rclone/rclone/vfs/vfscache"
 	"github.com/rclone/rclone/vfs/vfscommon"
 )
 
@@ -1170,23 +1171,19 @@ func RbDocMkdir(doc string, perms int, errOut *RbError) bool {
 func RbDocRename(sourceDoc string, targetDoc string, errOut *RbError) bool {
 	// Release filesystem reservations between attempts. A slow upload may
 	// continue while it is advancing; stalled jobs must release the SAF call.
-	var last uploadProgress
-	var deadline time.Time
+	var timer renameWaitTimer
 	var original renameSource
+	defer original.wait.Close()
 	for {
 		progress, err := tryRename(sourceDoc, targetDoc, &original)
 		if err == nil {
 			return true
 		}
-		if progress.jobs == 0 {
+		if progress.Jobs == 0 {
 			assignError(errOut, err, syscall.EIO)
 			return false
 		}
-		if progress != last {
-			last = progress
-			deadline = time.Now().Add(30 * time.Second)
-		}
-		if time.Now().After(deadline) {
+		if timer.expired(time.Now(), progress) {
 			assignError(errOut, syscall.EBUSY, syscall.EBUSY)
 			return false
 		}
@@ -1194,12 +1191,10 @@ func RbDocRename(sourceDoc string, targetDoc string, errOut *RbError) bool {
 	}
 }
 
-type uploadProgress struct {
-	bytes int64
-	jobs  int
-}
+type uploadProgress = vfscache.RenameProgress
 
 type renameSource struct {
+	wait vfscache.RenameWait
 	vfs  *vfs.VFS
 	node vfs.Node
 }
@@ -1231,8 +1226,8 @@ func tryRename(sourceDoc, targetDoc string, original *renameSource) (progress up
 		if err != syscall.EBUSY || offline.Load() || paused.Load() || c == nil {
 			return progress, err
 		}
-		progress.bytes, progress.jobs = c.UploadProgress(sourcePath)
-		if progress.jobs != 0 && original.node == nil {
+		progress = original.wait.Progress(c, sourcePath)
+		if progress.Jobs != 0 && original.node == nil {
 			node, statErr := sourceVfs.Stat(sourcePath)
 			if statErr != nil {
 				return uploadProgress{}, statErr
@@ -1240,7 +1235,7 @@ func tryRename(sourceDoc, targetDoc string, original *renameSource) (progress up
 			original.vfs, original.node = sourceVfs, node
 		}
 		// A commit can finish between the busy check and queue snapshot.
-		if progress.jobs != 0 || checkMutation(sourceDoc) != nil {
+		if progress.Jobs != 0 || checkMutation(sourceDoc) != nil {
 			return progress, err
 		}
 	}

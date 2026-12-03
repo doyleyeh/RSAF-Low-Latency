@@ -1,0 +1,973 @@
+diff --git a/vfs/vfscache/item.go b/vfs/vfscache/item.go
+index c30f14b..ec72a6f 100644
+--- a/vfs/vfscache/item.go
++++ b/vfs/vfscache/item.go
+@@ -56,12 +56,14 @@ import (
+ //
+ // The Info field is written to the backing store to store status
+ type Item struct {
+-	uploadRead  atomic.Int64 // bytes consumed by verified payload transfers over this item's lifetime
+-	writers     int          // writable VFS descriptors, including descriptors awaiting first I/O
+-	pins        int          // SAF descriptors may be open before the first VFS read
+-	needsReplay bool
+-	editMu      sync.Mutex // serializes intent, payload, and range acknowledgments
+-	recoveryErr error      // unknown cache state: keep both files and block modifications
++	uploadReadTime atomic.Int64 // monotonic tick of the last payload byte read
++	renameWaiters  int          // guarded by the device upload gate
++	uploadRead     atomic.Int64 // bytes consumed by verified payload transfers over this item's lifetime
++	writers        int          // writable VFS descriptors, including descriptors awaiting first I/O
++	pins           int          // SAF descriptors may be open before the first VFS read
++	needsReplay    bool
++	editMu         sync.Mutex // serializes intent, payload, and range acknowledgments
++	recoveryErr    error      // unknown cache state: keep both files and block modifications
+ 	// read only
+ 	c               *Cache                   // cache this is part of
+ 	mu              sync.Mutex               // protect the variables
+diff --git a/vfs/vfscache/rename_slots.go b/vfs/vfscache/rename_slots.go
+new file mode 100644
+index 0000000..6f61221
+--- /dev/null
++++ b/vfs/vfscache/rename_slots.go
+@@ -0,0 +1,172 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package vfscache
++
++import (
++	"container/list"
++	"context"
++	"sync"
++	"time"
++
++	"github.com/rclone/rclone/vfs/vfscache/writeback"
++)
++
++var deviceUploads = newUploadSlots(2)
++var uploadClock = time.Now()
++
++type uploadSlot struct {
++	item               *Item
++	ready              chan struct{}
++	ordinary, priority *list.Element
++	grantedAt          int64
++}
++
++type uploadSlots struct {
++	mu                    sync.Mutex
++	limit                 int
++	blocked, servedUrgent bool
++	waiting, urgent       list.List
++	active                map[*uploadSlot]bool
++	pending               map[*Item]map[*uploadSlot]bool
++	cacheWaiters          map[*Cache]int
++}
++
++func newUploadSlots(limit int) *uploadSlots {
++	return &uploadSlots{limit: limit, active: make(map[*uploadSlot]bool), pending: make(map[*Item]map[*uploadSlot]bool), cacheWaiters: make(map[*Cache]int)}
++}
++
++func SetTransferLimit(n int, blocked bool) { deviceUploads.configure(n, blocked) }
++
++func (g *uploadSlots) configure(n int, blocked bool) {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	g.limit, g.blocked = max(1, n), blocked
++	if blocked {
++		for g.waiting.Len() > 0 {
++			w := g.waiting.Front().Value.(*uploadSlot)
++			g.removeWaiter(w)
++			close(w.ready)
++		}
++	}
++	g.dispatch()
++}
++
++// A rename keeps its priority while the caller waits, including across the
++// handoff from the per-VFS scheduler to the shared device scheduler.
++func (g *uploadSlots) prioritize(item *Item) func() {
++	g.mu.Lock()
++	item.renameWaiters++
++	if item.renameWaiters == 1 {
++		for w := range g.pending[item] {
++			w.priority = g.urgent.PushBack(w)
++		}
++	}
++	g.mu.Unlock()
++	return func() {
++		g.mu.Lock()
++		defer g.mu.Unlock()
++		item.renameWaiters--
++		if item.renameWaiters == 0 {
++			for w := range g.pending[item] {
++				g.urgent.Remove(w.priority)
++				w.priority = nil
++			}
++		}
++	}
++}
++
++func (g *uploadSlots) removeWaiter(w *uploadSlot) {
++	g.waiting.Remove(w.ordinary)
++	w.ordinary = nil
++	if w.priority != nil {
++		g.urgent.Remove(w.priority)
++		w.priority = nil
++	}
++	delete(g.pending[w.item], w)
++	if len(g.pending[w.item]) == 0 {
++		delete(g.pending, w.item)
++	}
++	g.cacheWaiters[w.item.c]--
++	if g.cacheWaiters[w.item.c] == 0 {
++		delete(g.cacheWaiters, w.item.c)
++	}
++}
++
++// Use the same fairness rule as per-VFS dispatch. Wake only the waiter that
++// owns the newly available slot.
++func (g *uploadSlots) dispatch() {
++	for !g.blocked && len(g.active) < g.limit && g.waiting.Len() > 0 {
++		next := g.waiting.Front()
++		if g.urgent.Len() > 0 && !g.servedUrgent {
++			next = g.urgent.Front()
++		}
++		w := next.Value.(*uploadSlot)
++		g.servedUrgent = w.priority != nil && !g.servedUrgent
++		g.removeWaiter(w)
++		w.grantedAt = time.Since(uploadClock).Nanoseconds()
++		g.active[w] = true
++		close(w.ready)
++	}
++}
++
++func (g *uploadSlots) acquire(ctx context.Context, item *Item) (func(), error) {
++	g.mu.Lock()
++	if g.blocked || ctx.Err() != nil {
++		g.mu.Unlock()
++		return nil, context.Canceled
++	}
++	w := &uploadSlot{item: item, ready: make(chan struct{})}
++	w.ordinary = g.waiting.PushBack(w)
++	if item.renameWaiters > 0 {
++		w.priority = g.urgent.PushBack(w)
++	}
++	if g.pending[item] == nil {
++		g.pending[item] = make(map[*uploadSlot]bool)
++	}
++	g.pending[item][w] = true
++	g.cacheWaiters[item.c]++
++	g.dispatch()
++	g.mu.Unlock()
++
++	select {
++	case <-w.ready:
++	case <-ctx.Done():
++	}
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	if ctx.Err() != nil || !g.active[w] {
++		if w.ordinary != nil {
++			g.removeWaiter(w)
++		}
++		delete(g.active, w)
++		g.dispatch()
++		return nil, context.Canceled
++	}
++	writeback.RecordAdmission(ctx, w.grantedAt)
++	return func() {
++		g.mu.Lock()
++		defer g.mu.Unlock()
++		delete(g.active, w)
++		g.dispatch()
++	}, nil
++}
++
++// A waiter blocked by local worker capacity can depend on this cache's
++// current holders, or on the device gate if those workers are waiting there.
++// An already admitted source is assessed exclusively on its own progress.
++func (g *uploadSlots) blockerRead(item *Item, behindWorkers bool) (waiting bool, latest, activeSince int64) {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	global := len(g.active) >= g.limit && (len(g.pending[item]) != 0 || (behindWorkers && g.cacheWaiters[item.c] > 0))
++
++	for holder := range g.active {
++		if holder.item == item {
++			return false, 0, holder.grantedAt
++		}
++		if global || (behindWorkers && holder.item.c == item.c) {
++			if tick := holder.item.uploadReadTime.Load(); tick >= holder.grantedAt {
++				latest = max(latest, tick)
++			}
++		}
++	}
++	return true, latest, 0
++}
+diff --git a/vfs/vfscache/rename_slots_test.go b/vfs/vfscache/rename_slots_test.go
+new file mode 100644
+index 0000000..485a06e
+--- /dev/null
++++ b/vfs/vfscache/rename_slots_test.go
+@@ -0,0 +1,260 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package vfscache
++
++import (
++	"context"
++	"github.com/stretchr/testify/require"
++	"testing"
++	"time"
++)
++
++func TestRenameSlotFairnessAndBlockingScope(t *testing.T) {
++	g := newUploadSlots(1)
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	local, other := new(Cache), new(Cache)
++	owner := &Item{c: other}
++	release, err := g.acquire(ctx, owner)
++	require.NoError(t, err)
++	defer func() {
++		if release != nil {
++			release()
++		}
++	}()
++	tick := time.Since(uploadClock).Nanoseconds()
++	owner.uploadReadTime.Store(tick)
++	read := func(item *Item, local bool) int64 { _, n, _ := g.blockerRead(item, local); return n }
++	items := []*Item{{c: local}, {c: local}, {c: local}, {c: local}}
++	require.Zero(t, read(items[0], false), "unrelated holders cannot extend an unwaiting source")
++	require.Zero(t, read(items[0], true), "another cache needs an actual shared slot dependency")
++	done := make(chan int, 4)
++	ack := make(chan struct{})
++	for i, item := range items {
++		go func() {
++			end, err := g.acquire(ctx, item)
++			if err != nil {
++				return
++			}
++			done <- i
++			select {
++			case <-ack:
++			case <-ctx.Done():
++			}
++			end()
++		}()
++		require.Eventually(t, func() bool { g.mu.Lock(); defer g.mu.Unlock(); return g.waiting.Len() == i+1 }, time.Second, time.Millisecond)
++	}
++	defer g.prioritize(items[1])()
++	defer g.prioritize(items[3])()
++	require.EqualValues(t, tick, read(items[0], false), "global gate waiter sees its actual occupant")
++	require.EqualValues(t, tick, read(&Item{c: local}, true), "blocked local dispatch with a local worker waiting behind the global gate")
++	require.Zero(t, read(owner, false), "an admitted source can extend only its own progress")
++	release()
++	release = nil
++	var observed []int
++	for range 4 {
++		select {
++		case n := <-done:
++			observed = append(observed, n)
++		case <-ctx.Done():
++			t.Fatal(ctx.Err())
++		}
++		ack <- struct{}{}
++	}
++	require.Equal(t, []int{1, 0, 3, 2}, observed)
++}
++
++func TestRenameSlotsCancelAndPause(t *testing.T) {
++	g := newUploadSlots(1)
++	item := &Item{c: new(Cache)}
++	end, err := g.acquire(context.Background(), item)
++	require.NoError(t, err)
++	defer end()
++	run := func(stop func(context.CancelFunc)) {
++		ctx, cancel := context.WithCancel(context.Background())
++		defer cancel()
++		next := &Item{c: item.c}
++		releasePriority := g.prioritize(next)
++		defer releasePriority()
++		result := make(chan error, 1)
++		go func() {
++			f, err := g.acquire(ctx, next)
++			if f != nil {
++				f()
++			}
++			result <- err
++		}()
++		require.Eventually(t, func() bool { g.mu.Lock(); defer g.mu.Unlock(); return g.waiting.Len() == 1 }, time.Second, time.Millisecond)
++		stop(cancel)
++		select {
++		case err := <-result:
++			require.ErrorIs(t, err, context.Canceled)
++		case <-time.After(time.Second):
++			t.Fatal("slot waiter did not leave")
++		}
++		g.mu.Lock()
++		defer g.mu.Unlock()
++		require.Zero(t, g.waiting.Len())
++		require.Zero(t, g.urgent.Len())
++		require.Empty(t, g.pending)
++		require.Empty(t, g.cacheWaiters)
++		require.Len(t, g.active, 1)
++	}
++	run(func(cancel context.CancelFunc) { cancel() })
++	run(func(context.CancelFunc) { g.configure(1, true) })
++}
++
++func TestRenameSlotDirectoryDoesNotBorrowForAdmittedChild(t *testing.T) {
++	_, c := newSafetyCache(t)
++	c.opt.SafeWriteback = true
++	c.writeback.SetPaused(true)
++	c.opt.WriteBack = 1 << 50
++	child := func(name string) *Item {
++		i := c.Item(name)
++		itemWrite(t, i, "test page")
++		require.NoError(t, i.Close(nil))
++		return i
++	}
++	admitted, queued := child("chapter/001.tmp"), child("chapter/002.tmp")
++	deviceUploads.mu.Lock()
++	n, blocked := deviceUploads.limit, deviceUploads.blocked
++	deviceUploads.mu.Unlock()
++	deviceUploads.configure(2, false)
++	defer deviceUploads.configure(n, blocked)
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	release, err := deviceUploads.acquire(ctx, admitted)
++	require.NoError(t, err)
++	defer release()
++	other := &Item{c: new(Cache)}
++	releaseOther, err := deviceUploads.acquire(ctx, other)
++	require.NoError(t, err)
++	defer releaseOther()
++	other.uploadReadTime.Store(time.Since(uploadClock).Nanoseconds())
++	queuedCtx, stopQueued := context.WithCancel(ctx)
++	returned := make(chan struct{})
++	go func() {
++		f, _ := deviceUploads.acquire(queuedCtx, queued)
++		if f != nil {
++			f()
++		}
++		close(returned)
++	}()
++	defer func() { stopQueued(); <-returned }()
++	require.Eventually(t, func() bool {
++		deviceUploads.mu.Lock()
++		defer deviceUploads.mu.Unlock()
++		return len(deviceUploads.pending[queued]) == 1
++	}, time.Second, time.Millisecond)
++	var w RenameWait
++	defer w.Close()
++	one := w.Progress(c, "chapter/002.tmp")
++	require.True(t, one.Waiting)
++	require.False(t, one.BlockerRead.IsZero())
++	both := w.Progress(c, "chapter")
++	require.Equal(t, 2, both.Jobs)
++	require.False(t, both.Waiting)
++	require.True(t, both.BlockerRead.IsZero())
++	require.False(t, both.Admitted.IsZero())
++}
++
++func TestRenameSlotReopeningSourceReplacesWritebackRecord(t *testing.T) {
++	_, c := newSafetyCache(t)
++	c.opt.SafeWriteback = true
++	c.writeback.SetPaused(true)
++	c.opt.WriteBack = 1 << 50
++	item := c.Item("001.tmp")
++	itemWrite(t, item, "first")
++	require.NoError(t, item.Close(nil))
++	var w RenameWait
++	defer w.Close()
++	require.Equal(t, 1, w.Progress(c, "001.tmp").Jobs)
++	first := c.writeback.Queue()
++	require.Len(t, first, 1)
++	require.Less(t, first[0].Expiry, 1.0)
++
++	require.NoError(t, item.Open(nil))
++	_, err := item.WriteAt([]byte("second"), 0)
++	require.NoError(t, err)
++	require.NoError(t, item.Close(nil))
++	second := c.writeback.Queue()
++	require.Len(t, second, 1)
++	require.Equal(t, first[0].ID, second[0].ID)
++	require.Greater(t, second[0].Expiry, 3600.0)
++	require.Equal(t, 1, w.Progress(c, "001.tmp").Jobs)
++	require.Less(t, c.writeback.Queue()[0].Expiry, 1.0, "a live rename must expedite the replacement record")
++}
++
++func TestRenameSlotDirectoryDoesNotBorrowForFinishingCallback(t *testing.T) {
++	_, c := newSafetyCache(t)
++	c.opt.SafeWriteback = true
++	c.writeback.SetPaused(true)
++	c.opt.WriteBack = 1 << 50
++	child := func(name string) *Item {
++		i := c.Item(name)
++		itemWrite(t, i, "page")
++		require.NoError(t, i.Close(nil))
++		return i
++	}
++	a, b := child("chapter/001.tmp"), child("chapter/002.tmp")
++	deviceUploads.mu.Lock()
++	n, blocked := deviceUploads.limit, deviceUploads.blocked
++	deviceUploads.mu.Unlock()
++	deviceUploads.configure(1, false)
++	defer deviceUploads.configure(n, blocked)
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	finish := make(chan struct{})
++	waitingCallback := make(chan struct{})
++	callbackDone := make(chan struct{})
++	c.writeback.Add(a.writeBackID, "chapter/001.tmp", 4, false, func(ctx context.Context) error {
++		defer close(callbackDone)
++		end, err := deviceUploads.acquire(ctx, a)
++		if err != nil {
++			return err
++		}
++		end()
++		close(waitingCallback)
++		select {
++		case <-finish:
++			return nil
++		case <-ctx.Done():
++			return ctx.Err()
++		}
++	})
++	c.writeback.Nudge(a.writeBackID)
++	c.writeback.SetPaused(false)
++	select {
++	case <-waitingCallback:
++	case <-ctx.Done():
++		t.Fatal("callback not reached")
++	}
++	defer func() { close(finish); <-callbackDone }()
++	c.writeback.SetPaused(true)
++	other := &Item{c: new(Cache)}
++	end, err := deviceUploads.acquire(ctx, other)
++	require.NoError(t, err)
++	defer end()
++	other.uploadReadTime.Store(time.Since(uploadClock).Nanoseconds())
++	waitCtx, stop := context.WithCancel(ctx)
++	joined := make(chan struct{})
++	go func() {
++		f, _ := deviceUploads.acquire(waitCtx, b)
++		if f != nil {
++			f()
++		}
++		close(joined)
++	}()
++	defer func() { stop(); <-joined }()
++	require.Eventually(t, func() bool {
++		deviceUploads.mu.Lock()
++		defer deviceUploads.mu.Unlock()
++		return len(deviceUploads.pending[b]) > 0
++	}, time.Second, time.Millisecond)
++	var w RenameWait
++	defer w.Close()
++	p := w.Progress(c, "chapter")
++	require.Equal(t, 2, p.Jobs)
++	require.False(t, p.Waiting, "the first child's writeback is finishing after its slot release")
++	require.True(t, p.BlockerRead.IsZero())
++}
+diff --git a/vfs/vfscache/safe_control.go b/vfs/vfscache/safe_control.go
+index e0a7916..3b9234b 100644
+--- a/vfs/vfscache/safe_control.go
++++ b/vfs/vfscache/safe_control.go
+@@ -1,7 +1,6 @@
+ package vfscache
+ 
+ import (
+-	"context"
+ 	"encoding/json"
+ 	"errors"
+ 	"github.com/rclone/rclone/fs/config"
+@@ -149,53 +148,14 @@ func (c *Cache) RetryRecovery() {
+ 
+ func (c *Cache) DataRoot() string { return c.root }
+ func (c *Cache) Nudge(name string) {
+-	for _, item := range c.writeback.Queue() {
+-		if !item.Uploading && item.Tries == 0 && (item.Name == name || strings.HasPrefix(item.Name, name+"/")) {
+-			_ = c.writeback.SetExpiry(item.ID, time.Now(), 0)
+-		}
+-	}
+-}
+-
+-// Device-wide upload slots across independent VFS instances. Configuration changes wake waiters.
+-var transferGate = struct {
+-	sync.Mutex
+-	active, limit int
+-	blocked       bool
+-	changed       chan struct{}
+-}{limit: 2, changed: make(chan struct{})}
+-
+-func SetTransferLimit(n int, blocked bool) {
+-	transferGate.Lock()
+-	defer transferGate.Unlock()
+-	transferGate.limit = max(1, n)
+-	transferGate.blocked = blocked
+-	close(transferGate.changed)
+-	transferGate.changed = make(chan struct{})
+-}
+-func acquireTransfer(ctx context.Context) (func(), error) {
+-	for {
+-		transferGate.Lock()
+-		if transferGate.blocked {
+-			transferGate.Unlock()
+-			return nil, context.Canceled
+-		}
+-		if transferGate.active < transferGate.limit {
+-			transferGate.active++
+-			transferGate.Unlock()
+-			return func() {
+-				transferGate.Lock()
+-				transferGate.active--
+-				close(transferGate.changed)
+-				transferGate.changed = make(chan struct{})
+-				transferGate.Unlock()
+-			}, nil
+-		}
+-		ch := transferGate.changed
+-		transferGate.Unlock()
+-		select {
+-		case <-ch:
+-		case <-ctx.Done():
+-			return nil, ctx.Err()
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	for key, item := range c.item {
++		if key == name || strings.HasPrefix(key, name+"/") {
++			item.mu.Lock()
++			id := item.writeBackID
++			item.mu.Unlock()
++			c.writeback.Nudge(id)
+ 		}
+ 	}
+ }
+diff --git a/vfs/vfscache/safe_write.go b/vfs/vfscache/safe_write.go
+index 1b1aa5a..0a48065 100644
+--- a/vfs/vfscache/safe_write.go
++++ b/vfs/vfscache/safe_write.go
+@@ -198,7 +198,7 @@ func matchingPayload(ctx context.Context, obj fs.Object, size int64, sum string)
+ 
+ // Called without the item lock. Reopening a writer cancels and joins its previous upload.
+ func (item *Item) safeCommit(ctx context.Context, payload fs.Object) (result fs.Object, resultErr error) {
+-	release, err := acquireTransfer(ctx)
++	release, err := deviceUploads.acquire(ctx, item)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/vfs/vfscache/upload_progress.go b/vfs/vfscache/upload_progress.go
+index 56d5395..2a74708 100644
+--- a/vfs/vfscache/upload_progress.go
++++ b/vfs/vfscache/upload_progress.go
+@@ -5,6 +5,7 @@ import (
+ 	"context"
+ 	"io"
+ 	"strings"
++	"time"
+ 
+ 	"github.com/rclone/rclone/fs"
+ 	"github.com/rclone/rclone/vfs/vfscache/writeback"
+@@ -34,21 +35,63 @@ func (r uploadReader) Read(buf []byte) (int, error) {
+ 	n, err := r.ReadCloser.Read(buf)
+ 	if n > 0 {
+ 		r.item.uploadRead.Add(int64(n))
++		r.item.uploadReadTime.Store(time.Since(uploadClock).Nanoseconds())
+ 	}
+ 	return n, err
+ }
+ 
+-// UploadProgress returns zero jobs if any affected dirty file cannot make
+-// automatic progress. Preserve normal backoff for a transfer that already failed.
+-func (c *Cache) UploadProgress(name string) (bytes int64, jobs int) {
+-	queued := make(map[string]writeback.QueueInfo)
+-	for _, q := range c.writeback.Queue() {
+-		if q.Name == name || strings.HasPrefix(q.Name, name+"/") {
+-			queued[q.Name] = q
+-		}
++// RenameWait holds first-attempt priority for the lifetime of a SAF rename.
++// The caller releases it even if the source changes or a transfer fails.
++type RenameWait struct{ claims map[*Item]*renameClaim }
++type renameClaim struct {
++	job         writeback.RenamePriority
++	releaseSlot func()
++}
++
++func (w *RenameWait) Close() {
++	for _, claim := range w.claims {
++		claim.job.Close()
++		claim.releaseSlot()
++	}
++	w.claims = nil
++}
++
++func (w *RenameWait) prioritize(item *Item, id writeback.Handle) {
++	if w.claims == nil {
++		w.claims = make(map[*Item]*renameClaim)
+ 	}
++	claim := w.claims[item]
++	if claim == nil {
++		claim = &renameClaim{releaseSlot: deviceUploads.prioritize(item)}
++		w.claims[item] = claim
++	}
++	claim.job.Update(item.c.writeback, id)
++}
++
++// UploadProgress reports file-owned bytes and runnable jobs without changing
++// scheduling. A failed attempt in backoff keeps its existing retry deadline.
++func (c *Cache) UploadProgress(name string) (int64, int) {
++	p := (*RenameWait)(nil).Progress(c, name)
++	return p.Bytes, p.Jobs
++}
++
++// RenameProgress separates work on the requested path from evidence that its
++// first attempt is waiting for the workers or device slots it actually needs.
++type RenameProgress struct {
++	Bytes                 int64
++	Jobs                  int
++	Waiting               bool
++	BlockerRead, Admitted time.Time
++}
++
++// Progress only credits blocker activity when every affected dirty file is
++// waiting for admission. A stalled admitted child in a directory must not
++// borrow unrelated progress from a sibling waiting for a slot.
++func (w *RenameWait) Progress(c *Cache, name string) (p RenameProgress) {
+ 	c.mu.Lock()
+ 	defer c.mu.Unlock()
++	p.Waiting = true
++	var latest, admitted int64
+ 	for key, item := range c.item {
+ 		if key != name && !strings.HasPrefix(key, name+"/") {
+ 			continue
+@@ -56,19 +99,36 @@ func (c *Cache) UploadProgress(name string) (bytes int64, jobs int) {
+ 		item.mu.Lock()
+ 		dirty := item.info.Dirty
+ 		manual := item.writers != 0 || item.info.WriterOpen || item.info.Editing || item.info.Issue != "" || item.recoveryErr != nil
++		id := item.writeBackID
+ 		item.mu.Unlock()
+ 		if manual {
+-			return 0, 0
++			return RenameProgress{}
+ 		}
+ 		if !dirty {
+ 			continue
+ 		}
+-		q, ok := queued[key]
+-		if !ok || (!q.Uploading && q.Tries != 0) {
+-			return 0, 0
++		eligible, first, behindWorkers, attemptAdmission := c.writeback.RenameState(id, key)
++		if !eligible {
++			return RenameProgress{}
++		}
++		p.Bytes += item.uploadRead.Load()
++		p.Jobs++
++		if w != nil && first {
++			w.prioritize(item, id)
++			waiting, tick, activeSince := deviceUploads.blockerRead(item, behindWorkers)
++			p.Waiting = p.Waiting && waiting && attemptAdmission == 0
++			latest = max(latest, tick)
++			admitted = max(admitted, attemptAdmission, activeSince)
++		} else {
++			p.Waiting = false
+ 		}
+-		bytes += item.uploadRead.Load()
+-		jobs++
+ 	}
+-	return bytes, jobs
++	p.Waiting = p.Waiting && p.Jobs > 0
++	if p.Waiting && latest != 0 {
++		p.BlockerRead = uploadClock.Add(time.Duration(latest))
++	}
++	if admitted != 0 {
++		p.Admitted = uploadClock.Add(time.Duration(admitted))
++	}
++	return p
+ }
+diff --git a/vfs/vfscache/writeback/rename_priority.go b/vfs/vfscache/writeback/rename_priority.go
+new file mode 100644
+index 0000000..e58d958
+--- /dev/null
++++ b/vfs/vfscache/writeback/rename_priority.go
+@@ -0,0 +1,117 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package writeback
++
++import (
++	"context"
++	"time"
++)
++
++// Advance a first attempt once. Rechecking an already-due item must not move it
++// behind older queued work. The queue can dispatch or fail between snapshots.
++func (wb *WriteBack) Nudge(id Handle) {
++	wb.mu.Lock()
++	defer wb.mu.Unlock()
++	wb.nudge(wb.lookup[id])
++}
++
++func (wb *WriteBack) nudge(q *writeBackItem) {
++	if q == nil || !q.onHeap || q.tries != 0 {
++		return
++	}
++	now := time.Now()
++	if q.expiry.After(now) {
++		wb.items._update(q, now)
++		wb._resetTimer()
++	}
++}
++
++// RenamePriority follows the actual queued attempt. Reopening a file can
++// replace its writeback record while retaining the same cache item and handle.
++type RenamePriority struct {
++	wb     *WriteBack
++	record *writeBackItem
++}
++
++func (p *RenamePriority) Update(wb *WriteBack, id Handle) {
++	wb.mu.Lock()
++	defer wb.mu.Unlock()
++	q := wb.lookup[id]
++	if q == p.record {
++		return
++	}
++	p.releaseLocked()
++	if q == nil || !q.onHeap || q.tries != 0 {
++		return
++	}
++	wb.nudge(q)
++	if q.priority == nil {
++		q.priority = wb.urgent.PushBack(q)
++	}
++	q.renameWaiters++
++	p.wb, p.record = wb, q
++}
++
++func (p *RenamePriority) releaseLocked() {
++	if p.record == nil {
++		return
++	}
++	p.record.renameWaiters--
++	if p.record.renameWaiters == 0 {
++		p.wb.dropPriority(p.record)
++	}
++	p.record, p.wb = nil, nil
++}
++
++func (p *RenamePriority) Close() {
++	if p.record != nil {
++		p.wb.mu.Lock()
++		defer p.wb.mu.Unlock()
++		p.releaseLocked()
++	}
++}
++
++func (wb *WriteBack) dropPriority(q *writeBackItem) {
++	if q.priority != nil {
++		wb.urgent.Remove(q.priority)
++		q.priority = nil
++	}
++}
++
++// Alternate priority service with the ordinary earliest expiry. Every already
++// due upload keeps its place, even with a continuous stream of new renames.
++func (wb *WriteBack) popForUpload() *writeBackItem {
++	q := wb._peekItem()
++	urgent := wb.urgent.Front()
++	if urgent != nil && !wb.servedUrgent {
++		candidate := urgent.Value.(*writeBackItem)
++		if !candidate.expiry.After(time.Now()) {
++			q = candidate
++		}
++	}
++	wb.servedUrgent = q.priority != nil && !wb.servedUrgent
++	wb._removeItem(q)
++	return q
++}
++
++// RenameState reports eligibility and whether a first attempt is waiting for
++// per-VFS worker capacity. Uploading here can still mean waiting for a device slot.
++func (wb *WriteBack) RenameState(id Handle, name string) (eligible, first, behindWorkers bool, admitted int64) {
++	wb.mu.Lock()
++	defer wb.mu.Unlock()
++	q := wb.lookup[id]
++	if q == nil || q.name != name || (!q.uploading && q.tries != 0) {
++		return
++	}
++	return true, q.tries == 0 || (q.uploading && q.tries == 1), !q.uploading && wb.uploads >= wb.transferLimit(), q.admitted.Load()
++}
++
++type admissionKey struct{}
++
++// RecordAdmission attaches the device slot grant to the exact writeback attempt.
++// Its final verification and store callback still belong to that attempt after
++// the device slot becomes available for another payload.
++func RecordAdmission(ctx context.Context, tick int64) {
++	if q, ok := ctx.Value(admissionKey{}).(*writeBackItem); ok {
++		q.admitted.Store(tick)
++	}
++}
+diff --git a/vfs/vfscache/writeback/rename_priority_test.go b/vfs/vfscache/writeback/rename_priority_test.go
+new file mode 100644
+index 0000000..9a04ade
+--- /dev/null
++++ b/vfs/vfscache/writeback/rename_priority_test.go
+@@ -0,0 +1,48 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package writeback
++
++import (
++	"github.com/stretchr/testify/require"
++	"testing"
++	"time"
++	"unsafe"
++)
++
++func TestPendingRenamePriority(t *testing.T) {
++	wb, cancel := newTestWriteBack(t)
++	defer cancel()
++	wb.SetPaused(true)
++	now := time.Now()
++	var jobs []*writeBackItem
++	for i := 0; i < 6; i++ {
++		q := wb._newItem(Handle(i+1), "page", 16)
++		wb.items._update(q, now.Add(-time.Minute+time.Duration(i)))
++		jobs = append(jobs, q)
++	}
++	due := jobs[0].expiry
++	wb.Nudge(jobs[0].id)
++	require.Equal(t, due, jobs[0].expiry, "checking a due source again must not put it behind newer work")
++	request := func(id Handle) func() { var p RenamePriority; p.Update(wb, id); return p.Close }
++	drop1 := request(jobs[3].id)
++	defer drop1()
++	drop2 := request(jobs[4].id)
++	defer drop2()
++	drop3 := request(jobs[3].id)
++	drop3()
++	backoff := now.Add(time.Hour)
++	jobs[5].tries = 1
++	wb.items._update(jobs[5], backoff)
++	drop := request(jobs[5].id)
++	drop()
++	wb.Nudge(jobs[5].id)
++	require.Equal(t, backoff, jobs[5].expiry)
++	var order []Handle
++	for range 5 {
++		order = append(order, wb.popForUpload().id)
++	}
++	require.Equal(t, []Handle{4, 1, 5, 2, 3}, order)
++}
++
++func TestWriteBackIDAlignment(t *testing.T) {
++	require.Zero(t, unsafe.Offsetof(WriteBack{}.id)%8, "the upload ID is used atomically on 32-bit Android ABIs")
++}
+diff --git a/vfs/vfscache/writeback/writeback.go b/vfs/vfscache/writeback/writeback.go
+index 10c6b4b..2f69684 100644
+--- a/vfs/vfscache/writeback/writeback.go
++++ b/vfs/vfscache/writeback/writeback.go
+@@ -4,6 +4,7 @@ package writeback
+ 
+ import (
+ 	"container/heap"
++	"container/list"
+ 	"context"
+ 	"errors"
+ 	"math/rand/v2"
+@@ -28,10 +29,12 @@ type Handle uint64
+ 
+ // WriteBack keeps track of the items which need to be written back to the disk at some point
+ type WriteBack struct {
+-	paused    bool
+-	completed int64
++	urgent       list.List
++	servedUrgent bool
++	paused       bool
++	completed    int64
+ 	// read and written with atomic, must be 64-bit aligned
+-	id Handle // id of the last writeBackItem created
++	id atomic.Uint64 // id of the last writeBackItem created
+ 
+ 	ctx     context.Context
+ 	mu      sync.Mutex
+@@ -66,18 +69,21 @@ func New(ctx context.Context, opt *vfscommon.Options) *WriteBack {
+ //
+ // writeBack.mu must be held to manipulate this
+ type writeBackItem struct {
+-	name      string             // name of the item so we don't have to read it from item
+-	size      int64              // size of the item so we don't have to read it from item
+-	id        Handle             // id of the item
+-	index     int                // index into the priority queue for update
+-	expiry    time.Time          // When this expires we will write it back
+-	uploading bool               // True if item is being processed by upload() method
+-	onHeap    bool               // true if this item is on the items heap
+-	cancel    context.CancelFunc // To cancel the upload with
+-	done      chan struct{}      // closed when the cancellation completes
+-	putFn     PutFn              // To write the object data
+-	tries     int                // number of times we have tried to upload
+-	delay     time.Duration      // delay between upload attempts
++	admitted      atomic.Int64 // slot grant for this attempt, through store completion
++	priority      *list.Element
++	renameWaiters int
++	name          string             // name of the item so we don't have to read it from item
++	size          int64              // size of the item so we don't have to read it from item
++	id            Handle             // id of the item
++	index         int                // index into the priority queue for update
++	expiry        time.Time          // When this expires we will write it back
++	uploading     bool               // True if item is being processed by upload() method
++	onHeap        bool               // true if this item is on the items heap
++	cancel        context.CancelFunc // To cancel the upload with
++	done          chan struct{}      // closed when the cancellation completes
++	putFn         PutFn              // To write the object data
++	tries         int                // number of times we have tried to upload
++	delay         time.Duration      // delay between upload attempts
+ }
+ 
+ // A writeBackItems implements a priority queue by implementing
+@@ -192,6 +198,7 @@ func (wb *WriteBack) _pushItem(wbItem *writeBackItem) {
+ //
+ // call with the lock held
+ func (wb *WriteBack) _removeItem(wbItem *writeBackItem) {
++	wb.dropPriority(wbItem)
+ 	if wbItem.onHeap {
+ 		heap.Remove(&wb.items, wbItem.index)
+ 		wbItem.onHeap = false
+@@ -246,7 +253,7 @@ func (wb *WriteBack) _resetTimer() {
+ // handle.
+ func (wb *WriteBack) SetID(pid *Handle) {
+ 	if *pid == 0 {
+-		*pid = Handle(atomic.AddUint64((*uint64)(&wb.id), 1))
++		*pid = Handle(wb.id.Add(1))
+ 	}
+ }
+ 
+@@ -352,6 +359,8 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
+ 	defer wb.mu.Unlock()
+ 	putFn := wbItem.putFn
+ 	wbItem.tries++
++	wbItem.admitted.Store(0)
++	ctx = context.WithValue(ctx, admissionKey{}, wbItem)
+ 
+ 	fs.Debugf(wbItem.name, "vfs cache: starting upload")
+ 
+@@ -443,7 +452,7 @@ func (wb *WriteBack) processItems(ctx context.Context) {
+ 	for wbItem := wb._peekItem(); wbItem != nil; wbItem = wb._peekItem() {
+ 		// If reached transfer limit stop the timer - it will be
+ 		// restarted when an upload finishes
+-		if wb.uploads >= fs.GetConfig(wb.ctx).Transfers {
++		if wb.uploads >= wb.transferLimit() {
+ 			fs.Debugf(wbItem.name, "vfs cache: delaying writeback as --transfers exceeded")
+ 			resetTimer = false
+ 			break
+@@ -453,7 +462,7 @@ func (wb *WriteBack) processItems(ctx context.Context) {
+ 			break
+ 		}
+ 		// Pop the item, mark as uploading and start the uploader
+-		wbItem = wb._popItem()
++		wbItem = wb.popForUpload()
+ 		//fs.Debugf(wbItem.name, "uploading = true %p item %p", wbItem, wbItem.item)
+ 		wbItem.uploading = true
+ 		wb.uploads++
+@@ -584,3 +593,5 @@ func jitteredDelay(base time.Duration) time.Duration {
+ 	}
+ 	return base - time.Duration(rand.Int64N(int64(base/4)+1))
+ }
++
++func (wb *WriteBack) transferLimit() int { return fs.GetConfig(wb.ctx).Transfers }
