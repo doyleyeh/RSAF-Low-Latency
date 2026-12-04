@@ -163,6 +163,8 @@ internal object ImagePrefetch {
     private var lastRequestedDoc: String? = null
     private var lastReadAt = 0L
 
+    @Synchronized fun foregroundIdle() = activeReads == 0 && SystemClock.elapsedRealtime() - lastReadAt >= 100
+
     @Synchronized fun listed(uid: Int, parent: String, pages: List<ImagePage>) {
         val key = Directory(uid, parent)
         val entries = pages.filter { it.size != null && it.size in 1..MAX_BYTES }.associateBy { it.name }
@@ -250,7 +252,7 @@ internal object ImagePrefetch {
         while (PerformanceController.mayPrefetch) {
             synchronized(this) {
                 if (!window.needed(candidate)) return false
-                if (activeReads == 0 && SystemClock.elapsedRealtime() - lastReadAt >= 100) return true
+                if (foregroundIdle()) return true
             }
             Thread.sleep(50)
         }
@@ -261,7 +263,7 @@ internal object ImagePrefetch {
         remote: String, eligible: (RcloneRpc.RemoteConfig) -> Boolean, open: () -> T?,
     ): T? = PerformanceController.providerLock.read {
         if (!RemoteDocuments.isAvailable(remote)) return@read null
-        val config = RcloneRpc.remoteConfigs[remote] ?: return@read null
+        val config = RcloneConfig.prefetchConfig(remote) ?: return@read null
         if (!eligible(config) || config.hardBlockedOrDefault ||
             (config.softBlockedOrDefault && AppLock.isLocked)) return@read null
         open()

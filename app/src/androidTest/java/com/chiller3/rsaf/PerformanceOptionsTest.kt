@@ -60,6 +60,17 @@ class PerformanceOptionsTest {
         PerformanceOptions.fromJson(PerformanceOptions().toJson().put("prefetchWindow", "-1"))
     }
 
+    @Test fun chapterPrefetchIsIndependentOfImageWindowAcrossRestarts() {
+        val imagesOff = PerformanceOptions(prefetchPages = BigInteger.ZERO)
+        val previousVersion = imagesOff.toJson().also { it.remove("chapterPrefetchEnabled") }
+        assertFalse(PerformanceOptions.fromJson(previousVersion).chapterPrefetchEnabled)
+        val chaptersOn = imagesOff.copy(chapterPrefetchEnabled = true)
+        assertEquals(chaptersOn, PerformanceOptions.fromJson(JSONObject(chaptersOn.toJson().toString())))
+        assertEquals(BigInteger.ZERO, chaptersOn.prefetchWindow)
+        assertEquals(1, chaptersOn.toEngineJson().getInt("prefetchWindow"))
+        assertEquals(0, imagesOff.toEngineJson().getInt("prefetchWindow"))
+    }
+
     @Test fun stockWritesRequireAnExplicitDrivePrefetchOptInAndFullReadCache() {
         val managed = RcloneRpc.RemoteConfig(mapOf("type" to "drive"))
         val stock = managed.copy(performanceDisabled = true)

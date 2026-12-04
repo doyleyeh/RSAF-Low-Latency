@@ -29,10 +29,16 @@ object PerformanceController {
     @Volatile private var metered = true
     @Volatile private var changedAt = 0L
 
+    private val prefetchDelayMillis: Long?
+        get() = if (online && !metered && !options.paused) {
+            (5_000L - (SystemClock.elapsedRealtime() - changedAt)).coerceAtLeast(0)
+        } else null
+
     val mayPrefetch: Boolean
-        get() = online && !metered && !options.paused &&
-                SystemClock.elapsedRealtime() - changedAt >= 5_000 &&
-                options.prefetchWindow.signum() > 0
+        get() = options.prefetchWindow.signum() > 0 && prefetchDelayMillis == 0L
+
+    internal val chapterPrefetchDelayMillis: Long?
+        get() = if (options.chapterPrefetchEnabled) prefetchDelayMillis else null
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
@@ -46,10 +52,12 @@ object PerformanceController {
     @Synchronized private fun updateNetwork(caps: NetworkCapabilities?) {
         val nextOnline = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
         val nextMetered = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) != true
-        if (online != nextOnline || metered != nextMetered) changedAt = SystemClock.elapsedRealtime()
+        val changed = online != nextOnline || metered != nextMetered
+        if (changed) changedAt = SystemClock.elapsedRealtime()
         online = nextOnline
         metered = nextMetered
         Rcbridge.rbPerformanceNetwork(online, metered)
+        if (changed) ChapterPrefetch.wake(context)
     }
 
     fun init(applicationContext: Context) {
@@ -72,6 +80,7 @@ object PerformanceController {
 
     fun shutdown() {
         connectivity.unregisterNetworkCallback(callback)
+        ChapterPrefetch.reset()
     }
 
     private fun configure(value: PerformanceOptions) {
@@ -100,6 +109,7 @@ object PerformanceController {
             throw error
         }
         if (previous.prefetchWindow != next.prefetchWindow) ImagePrefetch.reset()
+        if (previous.chapterPrefetchEnabled != next.chapterPrefetchEnabled) ChapterPrefetch.wake(context)
     }
 
     @Synchronized fun action(name: String) {
@@ -116,6 +126,7 @@ object PerformanceController {
             if (transition != null) persist(previous)
             throw error.toException("rbPerformanceAction")
         }
+        if (transition != null) ChapterPrefetch.wake(context)
         if (name == "resume" || name == "retry") UploadRecoveryJob.enqueue(context)
     }
 

@@ -109,6 +109,7 @@ internal object RemoteDocuments {
         val after = update(before, config, upstreams)
         publish(before, after, ::expose, { retired ->
             ImagePrefetch.reset()
+            ChapterPrefetch.reset()
             val error = RbError()
             if (!Rcbridge.rbRetireConfigCaches(JSONArray(retired).toString(), error)) {
                 throw error.toException("retire reconfigured storage")

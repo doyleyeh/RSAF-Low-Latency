@@ -92,6 +92,7 @@ private fun PerformanceScreen(onBack: () -> Unit) {
         mutableStateOf(ArrayList(saved.values.map(Int::toString) + saved.prefetchPages.toString()))
     }
     var prefetchEnabled by rememberSaveable { mutableStateOf(saved.prefetchEnabled) }
+    var chapterPrefetchEnabled by rememberSaveable { mutableStateOf(saved.chapterPrefetchEnabled) }
     var report by remember { mutableStateOf<Dashboard?>(null) }
     var busy by remember { mutableStateOf(false) }
     var backupFolders by remember { mutableStateOf(ReaderBackupFolders.selected) }
@@ -104,10 +105,10 @@ private fun PerformanceScreen(onBack: () -> Unit) {
     val profile = PerformanceProfile.valueOf(preset)
     val prefetchInput = inputs.last()
     val prefetchPages = remember(prefetchInput) { prefetchInput.toBigIntegerOrNull()?.takeIf { it.signum() >= 0 } }
-    val draft = remember(preset, inputs, saved.paused, prefetchEnabled) {
+    val draft = remember(preset, inputs, saved.paused, prefetchEnabled, chapterPrefetchEnabled) {
         runCatching {
             PerformanceOptions(profile, inputs.dropLast(1).map(String::toInt), saved.paused,
-                prefetchEnabled, requireNotNull(prefetchPages))
+                prefetchEnabled, requireNotNull(prefetchPages), chapterPrefetchEnabled)
         }.getOrNull()
     }
 
@@ -380,6 +381,9 @@ private fun PerformanceScreen(onBack: () -> Unit) {
                     inputs = ArrayList(choice.defaults().map(Int::toString) + choice.defaultPrefetchPages.toString())
                 }, label = { Text(choice.label) })
             }
+            FilterChip(selected = chapterPrefetchEnabled, enabled = !busy,
+                onClick = { chapterPrefetchEnabled = !chapterPrefetchEnabled },
+                label = { Text(stringResource(R.string.performance_mihon_chapter_prefetch)) })
             FilterChip(selected = prefetchEnabled, enabled = !busy,
                 onClick = { prefetchEnabled = !prefetchEnabled },
                 label = { Text(stringResource(R.string.performance_prefetch_opt_in)) })

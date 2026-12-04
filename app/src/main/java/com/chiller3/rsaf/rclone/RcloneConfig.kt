@@ -77,7 +77,14 @@ object RcloneConfig {
         }
     }
 
+    // Checking every speculative cache chunk must not dump and parse the entire rclone config.
+    private fun prefetchSnapshot() = lazy { RcloneRpc.remoteConfigs }
+    @Volatile private var prefetchConfigs = prefetchSnapshot()
+
+    internal fun prefetchConfig(remote: String) = prefetchConfigs.value[remote]
+
     fun notifyConfigChanged() {
+        prefetchConfigs = prefetchSnapshot()
         Log.i(TAG, "Config was changed; notifying backup manager")
         backupManager.dataChanged()
     }

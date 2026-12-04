@@ -36,6 +36,7 @@ data class PerformanceOptions(
     val paused: Boolean = false,
     val prefetchEnabled: Boolean = false,
     val prefetchPages: BigInteger = profile.defaultPrefetchPages.toBigInteger(),
+    val chapterPrefetchEnabled: Boolean = false,
 ) {
     init {
         require(prefetchPages.signum() >= 0) { "Image prefetch window must be nonnegative" }
@@ -55,6 +56,7 @@ data class PerformanceOptions(
         put("profile", profile.name)
         put("paused", paused)
         put("prefetchEnabled", prefetchEnabled)
+        put("chapterPrefetchEnabled", chapterPrefetchEnabled)
         // Android's JSON parser can round large numeric literals through a Double.
         put(PREFETCH_WINDOW_KEY, prefetchPages.toString())
         for (field in PerformanceField.entries) {
@@ -62,8 +64,9 @@ data class PerformanceOptions(
         }
     }
 
-    // The SAF reader owns the window. The native VFS uses this field only to allow or suppress prefetch.
-    fun toEngineJson(): JSONObject = toJson().put(PREFETCH_WINDOW_KEY, prefetchWindow.signum())
+    // Both readers share the native VFS prefetch gate. Only the image predictor uses a page count.
+    fun toEngineJson(): JSONObject = toJson().put(PREFETCH_WINDOW_KEY,
+        if (chapterPrefetchEnabled || prefetchWindow.signum() > 0) 1 else 0)
 
     companion object {
         private const val PREFETCH_WINDOW_KEY = "prefetchWindow"
@@ -85,7 +88,7 @@ data class PerformanceOptions(
             val pages = if (data.has(PREFETCH_WINDOW_KEY)) data.get(PREFETCH_WINDOW_KEY).toString().toBigInteger()
                 else profile.defaultPrefetchPages.toBigInteger()
             return PerformanceOptions(profile, values, data.optBoolean("paused"),
-                data.optBoolean("prefetchEnabled", false), pages)
+                data.optBoolean("prefetchEnabled", false), pages, data.optBoolean("chapterPrefetchEnabled", false))
         }
     }
 }

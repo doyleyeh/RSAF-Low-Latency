@@ -14,6 +14,7 @@
     <string name="offline_covers_wrong_folder">Choose your EhViewer downloads folder inside a Google Drive connection in RSAF.</string>
     <string name="offline_covers_unavailable">Could not access saved covers.</string>
     <string name="performance_prefetch_opt_in">Enable speculative image prefetch</string>
+    <string name="performance_mihon_chapter_prefetch">Prefetch whole chapters in Mihon</string>
     <string name="performance_prefetch_pages">Image prefetch window (0 disables)</string>
     <string name="performance_prefetch_nonnegative">Enter a whole number of pages, 0 or greater.</string>
     <string name="performance_title">Performance and cache</string>
@@ -21,7 +22,7 @@
     <string name="performance_remote_enable">Use Drive performance profile</string>
     <string name="performance_remote_summary">Apply the selected cache and transfer settings to this remote</string>
     <string name="performance_prefetch_with_stock_writes">Prefetch images with stock uploads</string>
-    <string name="performance_prefetch_with_stock_writes_summary">Cache upcoming numbered images while using standard Drive uploads. Also turn on speculative image prefetch in Performance and cache and select a window above zero.</string>
+    <string name="performance_prefetch_with_stock_writes_summary">Allow this Drive connection to cache numbered images or Mihon CBZ chapters while using standard uploads. Choose which to enable in Performance and cache.</string>
     <string name="performance_prefetch_requires_full_cache">For image prefetch, set vfs_cache_mode to full in Custom VFS options or remove that override.</string>
     <string name="performance_active">Active profile · %1$s</string>
     <string name="performance_storage">%1$s cached of %2$s target · %3$s free on device</string>

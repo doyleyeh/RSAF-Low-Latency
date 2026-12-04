@@ -1,0 +1,188 @@
+diff --git a/vfs/chapter_prefetch.go b/vfs/chapter_prefetch.go
+new file mode 100644
+--- /dev/null
++++ b/vfs/chapter_prefetch.go
+@@ -0,0 +1,23 @@
++package vfs
++
++import "syscall"
++
++// PrefetchMissingChunk uses the cache item belonging to this exact file handle.
++// The caller owns the speculative handle until the step returns. Foreground
++// handles may continue reading the same cache item while network I/O runs.
++func (fh *RWFileHandle) PrefetchMissingChunk(offset, size, budget, reserve int64, otherCacheBytes func() int64) (int64, error) {
++	if size <= 0 || offset < 0 || offset > size {
++		return -1, EINVAL
++	}
++	fh.mu.Lock()
++	if fh.closed || !fh.speculative || !fh.readOnly() || fh.file.activeWriters() != 0 {
++		fh.mu.Unlock()
++		return -1, syscall.EBUSY
++	}
++	err := fh.openPending()
++	fh.mu.Unlock()
++	if err != nil {
++		return -1, err
++	}
++	return fh.item.PrefetchMissingChunk(offset, size, budget, reserve, &fh.chapterBudget, otherCacheBytes, fh.file.activeWriters)
++}
+diff --git a/vfs/read_write.go b/vfs/read_write.go
+--- a/vfs/read_write.go
++++ b/vfs/read_write.go
+@@ -17,6 +17,7 @@
+ // It will be open to a temporary file which, when closed, will be
+ // transferred to the remote.
+ type RWFileHandle struct {
++	chapterBudget vfscache.ChapterBudget
+ 	speculative bool // protected by mu
+ 	// read only variables
+ 	file  *File
+diff --git a/vfs/vfscache/chapter_prefetch.go b/vfs/vfscache/chapter_prefetch.go
+new file mode 100644
+--- /dev/null
++++ b/vfs/vfscache/chapter_prefetch.go
+@@ -0,0 +1,113 @@
++package vfscache
++
++import (
++	"io"
++	"sync"
++	"sync/atomic"
++	"syscall"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fs/config"
++	"github.com/rclone/rclone/lib/diskusage"
++	"github.com/rclone/rclone/lib/ranges"
++)
++
++// All newly written cache ranges go through _written. Counting overlapping
++// writes twice can only underestimate the remaining budget until the next scan.
++var chapterCacheWrites atomic.Int64
++
++// ChapterBudget belongs to one speculative handle. Take the cache inventory
++// with no item lock held. Between inventories, charge all growth to both limits
++// conservatively, including foreground reads and writes on other remotes.
++type ChapterBudget struct {
++	mu                      sync.Mutex
++	limit, available, stamp int64
++}
++
++func (q *ChapterBudget) fits(c *Cache, limit, needed int64, otherCacheBytes func() int64) bool {
++	q.mu.Lock()
++	defer q.mu.Unlock()
++	if q.limit == limit && needed <= q.available-(chapterCacheWrites.Load()-q.stamp) {
++		return true
++	}
++	q.stamp = chapterCacheWrites.Load()
++	q.limit = limit
++	q.available = limit
++	if otherCacheBytes != nil {
++		q.available -= otherCacheBytes()
++	}
++	if local := int64(c.opt.CacheMaxSize); local > 0 {
++		q.available = min(q.available, local)
++	}
++	for _, e := range c.Entries() {
++		q.available -= e.Bytes
++	}
++	return needed <= q.available-(chapterCacheWrites.Load()-q.stamp)
++}
++
++// Caller holds item.mu. File.activeWriters also covers ordinary Drive handles
++// that do not use the safe-writeback writer journal.
++func (item *Item) cleanChapter(size int64, activeWriters func() int) bool {
++	return item.fd != nil && item.o != nil && item.info.Size == size && item.o.Size() == size &&
++		item.writers == 0 && activeWriters() == 0 && !item.info.Dirty && item.recoveryErr == nil &&
++		!item.needsReplay && !item.info.WriterOpen && !item.info.Editing && !item.info.Conflict && item.info.Issue == ""
++}
++
++// PrefetchMissingChunk issues one closed byte range directly to the backend.
++// Foreground ReadAhead and chunkedreader buffering must not enlarge this GET.
++func (item *Item) PrefetchMissingChunk(offset, size, budget, reserve int64, q *ChapterBudget, otherCacheBytes func() int64, activeWriters func() int) (int64, error) {
++	item.preAccess()
++	defer item.postAccess()
++	item.mu.Lock()
++	if offset < 0 || size <= 0 || offset > size || !item.cleanChapter(size, activeWriters) {
++		item.mu.Unlock()
++		return -1, syscall.EBUSY
++	}
++	tail := item.info.Rs.FindMissing(ranges.Range{Pos: offset, Size: size - offset})
++	if tail.IsEmpty() {
++		item.mu.Unlock()
++		return size, nil
++	}
++	gap, _, _ := item.info.Rs.Find(tail)
++	gap.Size = min(gap.Size, 256<<10)
++	remaining := size - item.info.Rs.Size()
++	obj, fd, name, fingerprint := item.o, item.fd, item.name, item.info.Fingerprint
++	item.mu.Unlock()
++
++	if remaining <= 0 || !q.fits(item.c, budget, remaining, otherCacheBytes) {
++		return -1, syscall.ENOSPC
++	}
++	du, err := diskusage.New(config.GetCacheDir())
++	if err != nil {
++		return -1, err
++	}
++	reserve = max(reserve, int64(item.c.opt.CacheMinFreeSpace))
++	if reserve < 0 || du.Available < uint64(reserve) || du.Available-uint64(reserve) < uint64(remaining) {
++		return -1, syscall.ENOSPC
++	}
++
++	in, err := obj.Open(item.c.ctx, &fs.RangeOption{Start: gap.Pos, End: gap.End() - 1})
++	if err != nil {
++		return -1, err
++	}
++	b := make([]byte, gap.Size)
++	_, err = io.ReadFull(in, b)
++	closeErr := in.Close()
++	if err != nil {
++		return -1, err
++	}
++	if closeErr != nil {
++		return -1, closeErr
++	}
++
++	item.mu.Lock()
++	defer item.mu.Unlock()
++	if item.o != obj || item.fd != fd || item.name != name || item.info.Fingerprint != fingerprint || !item.cleanChapter(size, activeWriters) {
++		return -1, syscall.EBUSY
++	}
++	// Foreground may have filled any part of this hole while the GET ran.
++	if _, _, err := item.writeAtNoOverwrite(b, gap.Pos); err != nil {
++		return -1, err
++	}
++	return gap.End(), nil
++}
+diff --git a/vfs/vfscache/item.go b/vfs/vfscache/item.go
+--- a/vfs/vfscache/item.go
++++ b/vfs/vfscache/item.go
+@@ -1408,6 +1408,7 @@
+ // call with lock held
+ func (item *Item) _written(offset, size int64) {
+ 	// defer log.Trace(item.name, "offset=%d, size=%d", offset, size)("")
++	chapterCacheWrites.Add(size)
+ 	item.info.Rs.Insert(ranges.Range{Pos: offset, Size: size})
+ }
+ 
+@@ -1591,6 +1592,11 @@
+ // bytes which were processed but not actually written to the file.
+ func (item *Item) WriteAtNoOverwrite(b []byte, off int64) (n int, skipped int, err error) {
+ 	item.mu.Lock()
++	defer item.mu.Unlock()
++	return item.writeAtNoOverwrite(b, off)
++}
++
++func (item *Item) writeAtNoOverwrite(b []byte, off int64) (n int, skipped int, err error) {
+ 
+ 	// Don't write past the end of the item. If the file was shrunk
+ 	// with Truncate while the remote object is still longer, the
+@@ -1643,7 +1649,6 @@
+ 			break
+ 		}
+ 	}
+-	item.mu.Unlock()
+ 	if err == nil {
+ 		n += beyond
+ 		skipped += beyond

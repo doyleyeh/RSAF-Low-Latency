@@ -551,14 +551,18 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
     }
 
     /** Run [block] but only throw exceptions supported by [android.os.Parcel.writeException]. */
-    private inline fun <R> withParcelableException(fnfOk: Boolean = true, block: () -> R): R {
+    private inline fun <R> withParcelableException(
+        fnfOk: Boolean = true, mutatingDocument: String? = null, block: () -> R,
+    ): R {
         try {
-            val readLock = PerformanceController.providerLock.readLock()
-            readLock.lock()
-            try {
-                return block()
-            } finally {
-                readLock.unlock()
+            mutatingDocument?.let(ChapterPrefetch::quiesce).use {
+                val readLock = PerformanceController.providerLock.readLock()
+                readLock.lock()
+                try {
+                    return block()
+                } finally {
+                    readLock.unlock()
+                }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Operation failed", e)
@@ -796,7 +800,9 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         publicDocumentId: String,
         mode: String,
         signal: CancellationSignal?,
-    ): ParcelFileDescriptor = withParcelableException {
+    ): ParcelFileDescriptor = withParcelableException(mutatingDocument = publicDocumentId.takeIf {
+        mode != "r" && it.endsWith(".cbz", ignoreCase = true)
+    }) {
         val documentId = RemoteDocuments.toNative(publicDocumentId)
         debugLog("openDocument($documentId, $mode, $signal)")
         val (remote, config) = remoteConfigForDocument(documentId)
@@ -843,6 +849,10 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             else throw error.toException("rbDocStat")
         }
 
+        val chapterFile = if (config.allowsImagePrefetch && isMihonChapter(callingPackage, pfdMode, documentId, initialSize)) {
+            ChapterFile(Binder.getCallingUid(), publicDocumentId, documentId, initialSize)
+        } else null
+
         // We spawn a new thread for every opened file to handle I/O. When opening a file with
         // StorageManager.openProxyFileDescriptor(), which calls IVold.openAppFuseFile(), a
         // FUSE_LOOKUP request is sent to FuseAppLoop. The response depends on onGetSize(), which
@@ -856,7 +866,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         val ioHandler = Handler(ioThread.looper)
 
         val storageManager = context!!.getSystemService(StorageManager::class.java)
-        val proxyFd = ProxyFd(ioThread, documentId, initialSize, isWrite, config.allowsImagePrefetch)
+        val proxyFd = ProxyFd(ioThread, documentId, initialSize, isWrite, config.allowsImagePrefetch, chapterFile)
 
         try {
             return registerProxyBeforeOpen(
@@ -1001,7 +1011,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
     override fun renameDocument(
         publicDocumentId: String,
         displayName: String,
-    ): String = withParcelableException {
+    ): String = withParcelableException(mutatingDocument = publicDocumentId) {
         val documentId = RemoteDocuments.toNative(publicDocumentId)
         debugLog("renameDocument($documentId, $displayName)")
         val (remote, config) = remoteConfigForDocument(documentId)
@@ -1032,7 +1042,11 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
      *
      * This does not fail if the document has already been deleted.
      */
-    override fun deleteDocument(publicDocumentId: String) = withParcelableException {
+    override fun deleteDocument(publicDocumentId: String) = withParcelableException(mutatingDocument = publicDocumentId) {
+        deleteUnderLock(publicDocumentId)
+    }
+
+    private fun deleteUnderLock(publicDocumentId: String) {
         val documentId = RemoteDocuments.toNative(publicDocumentId)
         debugLog("deleteDocument($documentId)")
         val (remote, config) = remoteConfigForDocument(documentId)
@@ -1057,7 +1071,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
     override fun removeDocument(
         publicDocumentId: String,
         publicParentDocumentId: String,
-    ) = withParcelableException {
+    ) = withParcelableException(mutatingDocument = publicDocumentId) {
         val documentId = RemoteDocuments.toNative(publicDocumentId)
         val parentDocumentId = RemoteDocuments.toNative(publicParentDocumentId)
         debugLog("removeDocument($documentId, $parentDocumentId)")
@@ -1071,7 +1085,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             throw IllegalArgumentException("$documentId is not a child of $parentDocumentId")
         }
 
-        deleteDocument(publicDocumentId)
+        deleteUnderLock(publicDocumentId)
         revokeDocumentPermission(publicDocumentId)
     }
 
@@ -1148,7 +1162,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         publicSourceDocumentId: String,
         publicSourceParentDocumentId: String,
         publicTargetParentDocumentId: String,
-    ): String = withParcelableException {
+    ): String = withParcelableException(mutatingDocument = publicSourceDocumentId) {
         val sourceDocumentId = RemoteDocuments.toNative(publicSourceDocumentId)
         val sourceParentDocumentId = RemoteDocuments.toNative(publicSourceParentDocumentId)
         val targetParentDocumentId = RemoteDocuments.toNative(publicTargetParentDocumentId)
@@ -1172,9 +1186,11 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         private val initialSize: Long,
         val isWrite: Boolean,
         private val allowsImagePrefetch: Boolean,
+        private val chapterFile: ChapterFile?,
     ) : ProxyFileDescriptorCallback() {
         private val callerUid = android.os.Binder.getCallingUid()
         private var observedRead = false
+        private var chapter: OpenChapters.Chapter? = null
         private var coverWrite: Closeable? = null
         @Volatile private var opened: RbFile? = null
         val components by lazy { splitComponents(documentId) }
@@ -1195,6 +1211,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
                 coverWrite?.close()
                 throw e
             }
+            chapter = chapterFile?.let(ChapterPrefetch::open)
             synchronized(descriptorMonitor) { openDescriptors.add(this) }
             val context = context!!
             try {
@@ -1230,14 +1247,17 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             val error = RbError()
             val read = ImagePrefetch.beginRead(callerUid, documentId, !observedRead, allowsImagePrefetch && !isWrite)
             var first = false
+            var gotBytes = false
             try {
                 val n = handle.readAt(data, size.toLong(), offset, error)
                 if (n < 0) throw error.toException("RbFile.readAt")
                 first = !isWrite && !observedRead && n > 0 && offset == 0L
-                if (n > 0) observedRead = true
+                gotBytes = n > 0
+                if (gotBytes) observedRead = true
                 return n.toInt()
             } finally {
                 ImagePrefetch.endRead(context!!.applicationContext, read, first, initialSize)
+                if (gotBytes) chapter?.let { ChapterPrefetch.read(context!!.applicationContext, it) }
             }
         }
 
@@ -1266,6 +1286,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
 
         @Synchronized override fun onRelease() {
             if (released) return
+            chapter?.let(ChapterPrefetch::close)
             synchronized(descriptorMonitor) {
                 released = true
                 descriptorMonitor.notifyAll()
