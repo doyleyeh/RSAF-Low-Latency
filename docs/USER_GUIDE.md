@@ -1,6 +1,8 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Using Google Drive through the Android file picker
 
+[繁體中文](USER_GUIDE.zh-TW.md)
+
 RSAF adds a Drive connection to Android’s system file picker. An app that supports the Storage Access Framework (SAF) can use it to open a document, save an export, or request access to a folder. Each app chooses which of these actions it offers. You can set up and check the connection with the system file manager and a small local file.
 
 ## First-time setup
@@ -39,8 +41,8 @@ Open **RSAF home → your direct Drive connection → Behavior** to choose its w
 |---|---|
 | An editor saves repeatedly to one pathname | **Use Drive performance profile** enables managed writes and checks for conflicting changes. If safe replacement cannot be verified, the save can remain pending for review. Stock uploads allow ordinary overwrites, including replacement of a change from another device. |
 | An exporter creates a new file each time | In managed mode, a completed new file can be readable by another app on the same phone while it awaits upload. Use the independent Drive check above before relying on the export elsewhere. |
-| An image viewer lists a folder and opens numbered images in sequence | With **Enable speculative image prefetch** enabled and a window of 1–5, reading the first bytes of three consecutive numbered images can trigger requests for the next images. Stock uploads also require the connection’s **Prefetch images with stock uploads** switch. Prefetch needs full VFS caching and an unmetered, validated network. A viewer serving images from its own cache may never trigger it. |
-| An app seeks within a ZIP, CBZ or other large file | RSAF sees reads at offsets in one file. Full caching can reuse downloaded sections, and read-ahead can fetch bytes beyond the current position. The numbered-image feature cannot see entries inside a ZIP or select the next archive. An app that copies the entire archive locally may read it differently. |
+| An image viewer lists a folder and opens numbered images in sequence | With **Enable speculative image prefetch** enabled and a positive window (1–5 in r24, any positive whole number in r27 and later), reading the first bytes of three consecutive numbered images can trigger requests for the next images. Stock uploads also require the connection’s **Prefetch images with stock uploads** switch. Prefetch needs full VFS caching and an unmetered, validated network. A viewer serving images from its own cache may never trigger it. |
+| An app seeks within a ZIP, CBZ or other large file | RSAF sees reads at offsets in one file. Full caching can reuse downloaded sections, and read-ahead can fetch bytes beyond the current position. The numbered-image feature cannot see entries inside a ZIP or select the next archive. Stock Mihon can prefetch the rest of its open CBZ with the separate r28 chapter option. An app that copies the entire archive locally may read it differently. |
 
 The r24 emulator tests used an independent SAF client to check image requests and file contents. Compatibility and performance depend on how your app opens, reads and saves files. [Validation and limitations](LIMITATIONS.md)
 
@@ -75,7 +77,7 @@ The maintainer can choose **Google Auth Platform → Audience → Publish app** 
 | **Behavior → Allow local storage access** | Gives rclone access to shared phone storage for configurations that use it, such as a wrapper pointing under `/sdcard`. Google Drive alone works without Android's all-files permission. |
 | **App lock → Require authentication / Inactivity timeout / Lock now** | Authentication is off by default. When enabled, biometrics or the configured device PIN/password guard RSAF settings. The default timeout is 60 seconds, minimum 15. Use **Lock now** for immediate locking. Configure a secure device lock before relying on this. Remote access while RSAF is locked is controlled separately below. |
 | **Advanced → Allow Android backups** | Off by default. Allows settings and remote configuration to be backed up if Android reports an encrypted backup transport or a direct device transfer. Pending uploads and the file cache need their own recovery. |
-| **About → Version / Debug** | Tap the version for project information. Long-press it to toggle the hidden Debug section. **Verbose rclone logs** is off by default and can record sensitive data. **Add rclone internal cache remote** exposes the private cache for troubleshooting. Ordinary use needs neither. |
+| **About → Version / Debug** | Tap the version for project information. Long-press it to toggle the hidden Debug section. **Verbose rclone logs** is off by default and can record sensitive data. The r24 debug shortcut can expose an internal cache remote. From r26, RSAF blocks that shortcut, including old grants, and keeps its payload cache private. |
 
 ## Settings for one remote
 
@@ -90,7 +92,7 @@ Tap the remote name on RSAF's main screen. **Open remote** launches the system f
 | **Enable thumbnails** | On. Allows preview images for images, video, and music artwork. Browsing with thumbnails can increase traffic. |
 | **Report filesystem usage** | Off. Where supported, reports the backend's free and total space to clients. Querying those figures can slow the picker. |
 | **Use Drive performance profile** | On by default for new direct Drive connections. Turn it off for stock-style writes on that entire connection. An app can then overwrite the existing Drive file directly. Android can return from closing the file before RSAF finishes the upload, and a subsequent rename can still wait. The managed background queue and reader-folder backup policy apply while this switch is on. Close open files and resolve pending writes across RSAF before changing the mode. |
-| **Prefetch images with stock uploads** | For a direct Drive connection using stock uploads, allows RSAF to read upcoming numbered image files into its disk cache. Also enable speculative image prefetch in **Performance and cache** and apply a positive window. It applies to apps opening separate numbered image files on an unmetered, validated network. |
+| **Prefetch images with stock uploads** | Allows prefetch on a direct Drive connection using standard uploads and full VFS caching. Enable numbered-image prefetch with a positive window for individual images. From r28, enable the separate chapter option for Mihon CBZ archives. |
 | **Custom VFS options** | Advanced per-remote overrides, entered one `key=value` per line. **Save only** stores them for the next load. **Save and reload** also attempts to apply them now. [Performance settings](PROFILES.md) |
 
 ## What the dashboard means
@@ -124,6 +126,7 @@ If a save is still pending, compare the actual contents of the canonical file an
 | Cache budget / maximum cache age | How much eligible clean data RSAF aims to retain, and for how long. |
 | Minimum available storage / cleanup interval | The free-space reserve on the phone and how often the running engine checks for eligible eviction. |
 | Read ahead per file | Extra bytes fetched ahead of the current position within an open file. |
+| Prefetch whole chapters in Mihon | Available from r28, off by default. On an unmetered connection RSAF can fill missing ranges of an open Mihon CBZ in its private cache. [Startup and settings](#read-a-mihon-chapter-from-google-drive) |
 | Write-back delay / concurrent uploads | How long eligible writes wait after close and how many uploads can run at once. A busy queue may take longer than the configured delay. |
 | Directory cache lifetime / Drive change polling interval | How long folder listings stay cached and how often RSAF checks for external changes while active. Zero polling relies on expiry and local changes. |
 | Enable speculative image prefetch / image prefetch window | Prefetch is off by default. When enabled, a sequence of numbered page reads can trigger fetching upcoming pages. It uses extra data and cache space. Metered or unvalidated networks suppress speculation. |
@@ -142,10 +145,26 @@ Both apps can share one connection with separate subfolders. In the examples bel
 
 If pages appear in Drive but the chapter stays queued, keep the temporary files while you check the final archive. In a managed folder selected for replacement backups, RSAF can move a completed chapter's working directory to `.rsaf-recovery`. Deleting the chapter in Mihon leaves that recovery copy on Drive. [Mihon queue troubleshooting](TROUBLESHOOTING.md#mihon-shows-downloaded-pages-but-keeps-the-chapter-queued)
 
+### Read a Mihon chapter from Google Drive
+
+From r28, for chapters stored as `.cbz` files, RSAF can use the time you spend reading a page to fetch the rest of the open archive. Keep Mihon's storage location pointed at your existing RSAF folder on Drive. Whole-chapter prefetch starts off by default.
+
+1. Open your direct Google Drive remote in RSAF. If **Use Drive performance profile** is already on, go to step 2. If you use standard uploads, enable **Prefetch images with stock uploads** on that remote. This option requires full VFS caching.
+2. Open **Configuration → Performance and cache**, turn on **Prefetch whole chapters in Mihon**, and tap **Apply profile**. This setting works even with the numbered-image prefetch window set to zero.
+3. Open a downloaded CBZ or a local-source CBZ in Mihon on an unmetered connection. Leave the chapter open while you read.
+
+In r29, RSAF waits at least five seconds after Mihon's first successful archive read and at least one second after its latest startup read. The two waits overlap. Mihon decodes and draws the page itself. RSAF can observe its file reads, so the exact moment the first page appears varies. After startup, RSAF yields to foreground reads between background requests.
+
+The CBZ stays on Drive. RSAF caches its bytes in private phone storage outside Android's photo library. When you jump ahead, Mihon can read any cached part locally and decode the page. Closing the chapter's last open handle stops further prefetch. Clean cached bytes can be evicted as they age or space runs low. [Chapter startup measurements](VALIDATION.md#mihon-chapter-startup) · [Troubleshoot chapter prefetch](TROUBLESHOOTING.md#mihon-pages-still-need-drive-while-reading)
+
 ### EhViewer 2.0.2.9
 
 1. In stock EhViewer, open the navigation drawer and choose **Settings → Download → Download location → Document** (**設定 → 下載 → 下載路徑 → 檔案**). **Continue** (**繼續**) opens EhViewer's local path selector. From Android’s system picker choose **MyDrive → EhViewer → Use this folder → Allow**. Keep RSAF's **Add file extension** enabled.
 2. If that folder already contains EhViewer galleries, use **Settings → Download → Restore download items** (**回復下載的檔案**) and check **Downloads**. Restore looks at the selected folder’s immediate children for gallery metadata. For a new collection, download one small gallery and open an image directly from Drive on another device.
 3. EhViewer keeps its private database, settings and reader cache on the phone. Existing local galleries may need to be copied into the new folder and restored. For an ordinary folder of unrelated images, use EhViewer's local album workflow.
+
+**Download-list covers (r26 and later).** In RSAF, open **Performance and cache → EhViewer offline covers → Choose download folder**. Select the Drive folder that contains all the gallery folders. RSAF scans their existing `.thumb` files and shows how many covers it has saved on the phone. Newly downloaded galleries with a `.thumb` are picked up by a later scan. Tap **Refresh covers now** to request a scan sooner. The saved copies survive directory-listing expiry and **Clear safe cache**. [Offline cover settings](PROFILES.md#keep-ehviewer-download-covers-on-the-device)
+
+**Numbered page images.** In **Performance and cache**, turn on **Enable speculative image prefetch**, enter a positive **Image prefetch window** such as `17`, then tap **Apply profile**. With r27 or later you can enter any nonnegative whole number. RSAF starts looking ahead after three consecutive numbered page reads and stops at a gap or at the end of the sequence. Zero turns this predictor off. Standard Drive uploads use the same per-remote opt-in as the Mihon setup above. [Image prefetch settings and limits](PROFILES.md)
 
 Earlier managed builds were exercised with these readers. The r24 physical phone check covered installation, retained grants and a stock-upload connection configured for image prefetch. An independent Android client tested prefetch and ordinary writes against a controlled endpoint. [Test conditions and outstanding checks](LIMITATIONS.md)

@@ -1,6 +1,8 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Connect Google Drive to Mihon and other Android apps
 
+[繁體中文](SETUP.zh-TW.md)
+
 ## Install
 
 Install an APK from a source you trust, or [build it yourself](../README.md#build-from-source). Use the ARM64 APK on a modern ARM64 phone, or a universal APK for any supported architecture. Android may ask you to allow installation from the file manager used to open it. For a distributed APK, compare its SHA-256 with the checksum supplied by the distributor. Android SDK Build Tools can show the signing certificate with `apksigner verify --print-certs filename.apk`. An in-place update requires the same package name and signing identity.
@@ -30,6 +32,8 @@ For a shared release or an existing project, use the following procedure.
 ## Set Mihon’s storage location
 
 In Mihon, use **Select a folder** during onboarding or **More → Settings → Data and storage → Storage location**. Pick a dedicated `Mihon` folder under your RSAF remote, then tap **Use this folder → Allow**. Mihon creates its own `local`, `downloads`, and `autobackup` subfolders. For a quick read test, add a CBZ to `local/Series name/` and open it from Mihon’s **Browse → Sources → Local source**. [Full walkthrough](USER_GUIDE.md#first-time-setup) · [Mihon storage layout](https://mihon.app/docs/faq/storage)
+
+With r28 or later, enable **Prefetch whole chapters in Mihon** in RSAF to fill the rest of an open CBZ on the phone. Mihon can keep using the same Drive folder. [Reader setup and r29 startup timing](USER_GUIDE.md#read-a-mihon-chapter-from-google-drive)
 
 ## Set EhViewer's download directory
 

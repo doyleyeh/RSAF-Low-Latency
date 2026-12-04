@@ -7,6 +7,19 @@
     to update the actual links at the bottom of the file.
 -->
 
+[繁體中文](CHANGELOG.zh-TW.md)
+
+## Signed Low-Latency Edition reader updates
+
+The revision numbers below identify separately signed reader builds. To identify a GitHub Actions artifact, use its own `BUILD.json`. [Build and verification](docs/BUILD.md#verify-and-install)
+
+* **4.18.r29** delays whole-chapter prefetch while Mihon opens a CBZ. The first successful archive read starts a five-second grace period. Further startup reads leave at least one second of quiet before prefetch begins. These timers overlap. [Reader test results](docs/VALIDATION.md#mihon-chapter-startup)
+* **4.18.r28** adds optional whole-chapter prefetch for Mihon. RSAF uses idle reading time to fill missing ranges of the open Drive archive in its private cache.
+* **4.18.r27** accepts any nonnegative whole number for numbered-image prefetch. Zero turns it off.
+* **4.18.r26** adds a private library of offline EhViewer download covers. Saved covers survive clearing the ordinary cache.
+
+## Upstream RSAF
+
 ### Version 4.18
 
 * Move VFS cache directory out of Android's cache directory ([Issue #356], [PR #357])

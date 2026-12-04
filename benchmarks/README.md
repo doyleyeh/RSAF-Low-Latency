@@ -1,6 +1,8 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Reproduce storage benchmarks
 
+[繁體中文](README.zh-TW.md)
+
 The host generator uses Python's standard library to create deterministic lossless RGB PNGs, a ZIP containing those images, and a SHA-256 manifest. Use Python 3.11 or newer and a fresh destination for each corpus.
 
 ```sh
@@ -33,6 +35,8 @@ python benchmarks/check_download.py --all-recent --within-minutes 30
 The time window uses the modification times of immediate child folders. If the grant points directly at an album, the script checks that album. Use `--latest` for the most recently modified candidate without typing its name. An unrelated folder update can make that selection ambiguous or select a folder with no readable header. Use `--album "exact folder name"` to check a specific gallery. That argument can remain in your shell history. Use `--adb` to specify the path to adb or `--serial` to select a device. The check supports the stock VERSION2 header and Android user 0. Exit status 0 means the checked sequences are complete, 1 indicates a page mismatch and 2 means the check could not establish a result.
 
 ## Paired trials
+
+For Mihon CBZ prefetch, measure the first **visible page** and the first **background archive request** separately. The separate signed r29 build was tested with stock Mihon on a simulated Drive. That test recorded when a screenshot showed the known page image, then compared that time with the fixture's first 256 KiB background range request. It also recorded unique archive bytes served while the reader stayed on page 1. To check reuse, the test blocked media downloads for the chapter, restarted both apps and jumped to a previously unread page while metadata remained available. The results include the trial that fetched only part of the archive. [r29 measurements](../docs/measurements/api35-r29-mihon-first-page.json) · [Test conditions and findings](../docs/VALIDATION.md#mihon-chapter-startup)
 
 1. Record build SHA, device, Android version, free disk, network and EhViewer's cache/preload settings. Confirm the upload queue has drained before safe eviction. Call the first pass cold only when the provider cache was observed empty for those files. Repeat with cache intact for warm latency.
 2. Alternate baseline/fork order on the same device over at least three trials. Record fast Wi-Fi, high-latency, metered mobile, interruption and offline conditions separately. Identify emulator network shaping and competing host workloads in the results.

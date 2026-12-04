@@ -15,10 +15,19 @@ Upstream RSAF already provides the picker integration and rclone backends. This 
 |---|---|
 | Edits documents or exports backups | A new export can use either upload mode. If the app repeatedly saves the same document, stock uploads can overwrite an intervening edit. Managed uploads check the existing file and preserve the new bytes if a replacement cannot be verified. |
 | Browses or organizes files | A SAF file manager can list folders and request create, rename, copy, move or delete operations where the backend supports them. Deleting a cloud file here can delete it in Drive. |
-| Reads a sequence of separate images | After the same app lists a folder and reads the beginning of three consecutive numbered files, RSAF can fetch upcoming images. For example, `001.webp` through `003.webp` can warm `004.webp`. |
+| Reads a sequence of separate images | With image prefetch enabled, reading the beginning of three consecutive numbered files can warm upcoming images. For example, `001.webp` through `003.webp` can warm `004.webp`. The r24 implementation also needs the app to list the folder. |
 | Opens a ZIP or CBZ archive | The app sees one file and can seek within it. Full read caching can reuse previously fetched byte ranges. The app controls when to open the next archive. |
 
 Image prefetch accepts JPEG, PNG, WebP, GIF and AVIF files up to 5 MiB each. It waits for a stable, validated, unmetered network and enabled transfers. A cache can contain only part of a file. Keep a local copy of anything you need to open fully offline. [Read caching and prefetch](docs/PROFILES.md)
+
+## Reading on signed builds r26–r29
+
+The public source in this checkout uses the earlier r24 reader implementation. Check the installed APK version when following these instructions. [Build and version information](docs/BUILD.md)
+
+- **Mihon CBZ chapters (r28+).** Keep Mihon pointed at its Drive folder. In RSAF, enable **Performance and cache → Prefetch whole chapters in Mihon** and tap **Apply profile**. Standard Drive uploads also require **Prefetch images with stock uploads** and full VFS caching. RSAF fills missing bytes of the open chapter in private storage. In r29 it waits at least five seconds after the first successful read and one second after the latest startup read. The timers overlap. Mihon decodes and displays the page. [Reader setup](docs/USER_GUIDE.md#read-a-mihon-chapter-from-google-drive)
+- **EhViewer downloads.** On r26 and later, select the parent gallery folder under **EhViewer offline covers** to save the existing `.thumb` files privately. The saved covers survive **Clear safe cache**. On r27 and later you can enter any nonnegative whole number for the numbered-image window, such as 17. Zero disables image prefetch. Mihon's chapter option works independently. [Cover and image settings](docs/PROFILES.md)
+
+In two r29 trials with stock Mihon 0.21.3 and a 77 MB synthetic chapter, the first background request came about 3.9 seconds after the first confirmed page image. One run cached the entire chapter and reopened an unread page with zero new media downloads. The other stopped at about 55 MB. [Measurements and limitations](docs/VALIDATION.md#mihon-chapter-startup)
 
 <a id="connect-a-library"></a>
 
@@ -38,11 +47,11 @@ Open **Remotes → your connection name → Behavior**. **Use Drive performance 
 | Setup | Use Drive performance profile (connection) | Prefetch images with stock uploads (connection) | Enable speculative image prefetch (global) |
 |---|---|---|---|
 | ① Stock uploads only | Off | Off | Either setting |
-| ② Stock uploads with image prefetch | Off | On | On, window 1–5 |
-| ③ Managed uploads with image prefetch | On | Hidden | On, window 1–5 |
+| ② Stock uploads with image prefetch | Off | On | On, positive window |
+| ③ Managed uploads with image prefetch | On | Hidden | On, positive window |
 | ④ Managed uploads without image prefetch (fresh install default) | On | Hidden | Off, or window 0 |
 
-For **①**, turn off both connection switches, starting with **Use Drive performance profile**. For the global column, open **Configuration → Performance and cache**, choose a preset, set **Enable speculative image prefetch** and **Image prefetch window (0 disables)**, then tap **Apply profile**. This affects every eligible connection. [Presets and cache budgets](docs/PROFILES.md)
+For **①**, turn off both connection switches, starting with **Use Drive performance profile**. For the global column, open **Configuration → Performance and cache**, choose a preset, set **Enable speculative image prefetch** and **Image prefetch window (0 disables)**, then tap **Apply profile**. This affects every eligible connection. The r24 window accepts up to five pages. [Presets and cache budgets](docs/PROFILES.md)
 
 Before changing upload mode, close files, finish transfers and resolve protected work **across RSAF**. For different modes in two apps, create two named direct Drive connections and select one in each app.
 
@@ -67,6 +76,12 @@ If a file changed on Drive or several objects share its name, a managed write ma
 
 - **Mihon 0.21.3** uses **More → Settings → Data and storage → Storage location** to select a folder. A CBZ under `Mihon/local/Series name/` can be opened in **Browse → Sources → Local source**. [Mihon version used](https://github.com/mihonapp/mihon/releases/tag/v0.21.3)
 - **EhViewer 2.0.2.9** opens the system picker from **Settings → Download → Download location → Document**. For an existing gallery, use **Restore download items** after granting its parent folder. [EhViewer version used](https://github.com/xiaojieonly/Ehviewer_CN_SXJ/releases/tag/2.0.2.9) · [Step-by-step reader examples](docs/USER_GUIDE.md#optional-examples-for-mihon-and-ehviewer)
+
+## Reader documentation
+
+[User guide](docs/USER_GUIDE.md) · [Profiles](docs/PROFILES.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Signed-build results](docs/VALIDATION.md) · [Changelog](CHANGELOG.md)
+
+[Architecture](docs/ARCHITECTURE.md) · [Build and verification](docs/BUILD.md) · [Benchmark methods](benchmarks/README.md) · [Upstream maintenance](docs/UPSTREAM_CHANGES.md)
 
 ## Build from source
 

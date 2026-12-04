@@ -1,0 +1,118 @@
+{
+  "candidate": "4.18.r29.g260fc66",
+  "releaseSha256": "77c7a1d9636cd97a92f122bc331f9a32faa5230f3705c5b56c5210c9a1b1312d",
+  "stockMihon": "0.21.3",
+  "mihonSha256": "ec762db5e17d334a2dc0adf6c6ae9aec400499217e7625e8b7fbd40a86887671",
+  "archiveBytes": 77014139,
+  "archiveSha256": "bb5cfe96080d51b9b92fa3d08fdf5eb582c8d3b69938f0db631e3ea6f0bfea55",
+  "r28RepeatOn": {
+    "name": "Extra",
+    "started": 1796396591.293208,
+    "visible": 1796396594.9721997,
+    "firstMedia": 1796396592.6162136,
+    "totalBytes": 77014139,
+    "deliveredAtFirstFrame": 7668859,
+    "settledBytes": 77014139,
+    "mediaCount": 213,
+    "exact256kMediaCount": 202,
+    "firstExact256k": 1796396593.2850163,
+    "afterFrameSeconds": -1.6871833801269531,
+    "firstVisibleSeconds": 3.6789917945861816,
+    "settledLastByteSeconds": 30.656171798706055,
+    "confirmedIdleSeconds": 0.0822286605834961
+  },
+  "r29On": [
+    {
+      "name": "Other",
+      "started": 1796397219.531033,
+      "visible": 1796397221.1089935,
+      "firstMedia": 1796397219.9369197,
+      "totalBytes": 77014139,
+      "deliveredAtFirstFrame": 11076731,
+      "settledBytes": 54981755,
+      "mediaCount": 80,
+      "exact256kMediaCount": 71,
+      "firstExact256k": 1796397225.0468454,
+      "afterFrameSeconds": 3.937851905822754,
+      "firstVisibleSeconds": 1.57796049118042,
+      "settledLastByteSeconds": 11.40574860572815,
+      "confirmedIdleSeconds": 28.634868144989014
+    },
+    {
+      "name": "Reader",
+      "started": 1796397462.983068,
+      "visible": 1796397464.8119483,
+      "firstMedia": 1796397463.5519316,
+      "totalBytes": 77014139,
+      "deliveredAtFirstFrame": 9110651,
+      "settledBytes": 77014139,
+      "mediaCount": 169,
+      "exact256kMediaCount": 158,
+      "firstExact256k": 1796397468.692315,
+      "afterFrameSeconds": 3.880366802215576,
+      "firstVisibleSeconds": 1.8288803100585938,
+      "settledLastByteSeconds": 20.02123260498047,
+      "confirmedIdleSeconds": 0.20189213752746582
+    }
+  ],
+  "r29Off": {
+    "name": "Trial",
+    "started": 1796397679.6094122,
+    "visible": 1796397681.665886,
+    "firstMedia": 1796397680.1063292,
+    "totalBytes": 77014139,
+    "deliveredAtFirstFrame": 8979579,
+    "settledBytes": 39257211,
+    "mediaCount": 9,
+    "exact256kMediaCount": 0,
+    "firstExact256k": null,
+    "afterFrameSeconds": null,
+    "firstVisibleSeconds": 2.056473731994629,
+    "settledLastByteSeconds": 6.531156301498413,
+    "confirmedIdleSeconds": 28.12214708328247
+  },
+  "blockedMediaAndRestartedBothAppsPage6": {
+    "page": 6,
+    "matching": 6238,
+    "delay": 2.8135476112365723,
+    "gets": [],
+    "served": 0,
+    "denied": 0
+  },
+  "additionalMediaGetsFromBeforeRestartToPage6": 0,
+  "controlPage6": {
+    "page": 6,
+    "matching": 6238,
+    "delay": 5.50049901008606,
+    "gets": [
+      [
+        18870272,
+        20967423
+      ],
+      [
+        20967424,
+        25161727
+      ],
+      [
+        25161728,
+        33550335
+      ],
+      [
+        33550336,
+        41938943
+      ],
+      [
+        41938944,
+        50327551
+      ]
+    ],
+    "served": 28049408,
+    "denied": 0
+  },
+  "notes": [
+    "Mock Drive endpoints substituted in RSAF build only. UI sample timestamps are after completed screenshots, not an internal renderer callback.",
+    "Ordinary 2/4/8 MiB media and ZIP trailer reads are excluded from exact 256 KiB speculative GETs.",
+    "First r29 ON read showed less than the full archive across all recorded media while on page 1. The last range completed and the emulator had unmetered validated Wi-Fi, free storage and both apps alive. An Android freeze was logged about 111s after the final GET; cause unconfirmed.",
+    "On the second ON run, the first fixed-coordinate attempt touched outside the SeekBar after the AVD density changed. The reported page-6 time is from the separate corrected accessibility-located slider tap to visible page 6."
+  ]
+}

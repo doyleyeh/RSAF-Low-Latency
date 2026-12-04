@@ -1,0 +1,79 @@
+{
+  "mihon": "0.21.3",
+  "chapterFlagOff": {
+    "firstPageSeconds": 1.879108190536499,
+    "firstPagePositiveImageSamples": 6701,
+    "firstPage": {
+      "totalBytes": 77014139,
+      "uniqueBytesSent": 4785275,
+      "numberOfMediaGets": 4
+    },
+    "settled": {
+      "totalBytes": 77014139,
+      "uniqueBytesSent": 31917179,
+      "numberOfMediaGets": 8
+    },
+    "settledLastByteSeconds": 8.370840549468994,
+    "settledIdleSeconds": 25.798789262771606,
+    "jump": {
+      "page": 6,
+      "matching": 5942,
+      "delay": 11.012950897216797,
+      "gets": [
+        [
+          13627392,
+          15724543
+        ],
+        [
+          15724544,
+          19918847
+        ],
+        [
+          19918848,
+          28307455
+        ],
+        [
+          28307456,
+          36696063
+        ],
+        [
+          36696064,
+          45084671
+        ]
+      ],
+      "served": 29884416,
+      "denied": 0
+    }
+  },
+  "chapterFlagOn": {
+    "firstPageSeconds": 4.166701793670654,
+    "firstPagePositiveImageSamples": 6951,
+    "firstPage": {
+      "totalBytes": 77014139,
+      "uniqueBytesSent": 5178491,
+      "numberOfMediaGets": 9
+    },
+    "settled": {
+      "totalBytes": 77014139,
+      "uniqueBytesSent": 77014139,
+      "numberOfMediaGets": 243
+    },
+    "settledLastByteSeconds": 40.90754580497742,
+    "settledIdleSeconds": 1.8630821704864502,
+    "jump": {
+      "page": 6,
+      "matching": 5942,
+      "delay": 4.3210766315460205,
+      "gets": [],
+      "served": 0,
+      "denied": 0
+    }
+  },
+  "originalReleaseSha256": "1131f9366ba7ad0f59ebb86718b91345950ac2c47ee8501afc4d66a41ab7a455",
+  "loopbackReleaseSha256": "260d44a94d94d81741bca4ad65831b664e5015648c25683ad12e795a4b4390b2",
+  "stockMihonSha256": "ec762db5e17d334a2dc0adf6c6ae9aec400499217e7625e8b7fbd40a86887671",
+  "archiveSha256": "e9364793112adf8861141ef597ed63921748ab09faca54369f2181648d0bcd3a",
+  "archiveBytes": 77014139,
+  "laterPage6PngBytes": 38416185,
+  "restartBothAppsWithMediaBlockedObservedChapterMediaGets": 0
+}

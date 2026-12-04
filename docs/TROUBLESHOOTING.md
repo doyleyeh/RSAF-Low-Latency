@@ -1,6 +1,8 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Troubleshooting and recovery
 
+[繁體中文](TROUBLESHOOTING.zh-TW.md)
+
 | Symptom | What to check |
 |---|---|
 | EhViewer shows only local folders | Choose **Document** in the download-location chooser. Open the system picker's navigation drawer and select the RSAF remote. Confirm that the provider is unlocked and the remote enabled. |
@@ -16,6 +18,14 @@
 | Offline pages are missing | The reader can need metadata or uncached ranges. Reconnect and retry. Check whether the working set fits the configured budget. |
 | A downloaded chapter keeps its temporary name | RSAF can publish a sealed page's new local name while it uploads. A move that still requires Drive verification can return “busy.” Keep the temporary file, resume transfers and retry the chapter. If another file already has the intended name, check both files. |
 | APK update fails | Compare package, ABI, version code and signing certificate. Locate the original key before considering reinstallation. |
+
+## Mihon pages still need Drive while reading
+
+- **Check the archive and both settings.** Open a finished `.cbz` through Mihon's RSAF storage folder. With r28 or later, enable **Prefetch whole chapters in Mihon** and tap **Apply profile**. A direct Drive remote using standard uploads also needs **Prefetch images with stock uploads** and full VFS caching. EhViewer's numbered-image window can stay at its current value. [Mihon setup](USER_GUIDE.md#read-a-mihon-chapter-from-google-drive)
+- **Check the connection and pause state.** Android must report internet access on an unmetered network. In **Performance and cache**, use **Resume transfers** if transfers are paused. Leave the chapter open. The first page still needs its uncached bytes from Drive and time to decode. With r29 the background worker gives the opening reads at least five seconds, then runs when the startup reads have also been quiet for a second.
+- **Check phone space.** Compare **Cached / Free** with the cache budget and minimum available storage. The missing archive bytes must fit alongside existing cached data while preserving the free-space reserve. Closing the chapter stops new requests. On a later visit Mihon may also need metadata or bytes evicted since your last read. **Pending / Uploading** counts writes and cannot tell you how much of a chapter has been cached.
+
+In two r29 tests the first background media request followed the visible first page in both runs. One run filled the entire chapter and reopened an unread page without a media request. The other stopped after a partial fill for an undetermined reason. [Mihon chapter startup measurements](VALIDATION.md#mihon-chapter-startup)
 
 ## Mihon shows downloaded pages but keeps the chapter queued
 
