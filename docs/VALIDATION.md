@@ -3,7 +3,27 @@
 
 [繁體中文](VALIDATION.zh-TW.md)
 
-These measurements cover signed reader builds r26–r29. The tests used synthetic media. The timings for Mihon are from an Android 15 emulator with a controlled Drive endpoint. The physical phone was used to verify the signed upgrade and settings persistence.
+These measurements cover signed reader builds r26–r30. The tests used synthetic media. The timings for Mihon are from an Android 15 emulator with a controlled Drive endpoint. The physical phone was used to verify the signed upgrade and settings persistence.
+
+<a id="mihon-prefetch-recovery"></a>
+
+## r30 chapter prefetch recovery
+
+In the original partial r29 trial, foreground and background requests together received 54,981,755 distinct bytes. The final background request ended at byte 35,123,199. The client did not record an error code, so that trial alone cannot identify what stopped the worker.
+
+A separate native test refreshed the same Drive object from a second reader during a range request. r30 discarded the in-flight response and retried the missing range after checking the Drive ID, fingerprint and cache state. Introducing a different object ID or a concurrent writer also discarded the response. The test passed 20 consecutive runs.
+
+Stock Mihon 0.21.3 opened the same ten-page synthetic CBZ on Android 15 with an empty clean cache and a validated unmetered connection. Only the RSAF test APK redirected Drive to the fixture. In the fault trials, the server closed the eighth 256 KiB background response after 128 KiB. All subsequent requests were allowed. Both interruptions started at byte 3,928,064.
+
+| Trial | Tap to first confirmed page | First page to first background GET | Outcome |
+|---|---:|---:|---|
+| r29, one interrupted response | 3.57 s | 2.78 s | No retry of the range during nearly 39 s of observation on page 1 |
+| r30, one interrupted response | 3.75 s | 2.80 s | Same range requested again 1.19 s later and all 256 KiB returned |
+| r30, healthy control | 1.97 s | 3.89 s | Served ranges covered the archive |
+
+The r30 fault trial recorded an I/O failure (`errno=5`). After warming the chapter, the fixture denied media for the CBZ and continued serving metadata. Both apps restarted. Stock Mihon displayed the previously unread sixth page in 2.66 s with zero new media GETs. A separate SAF client then read the entire archive. All 77,014,139 bytes matched the fixture SHA-256 with zero media GETs. Counting only fully transmitted HTTP responses underestimates retained bytes because ordinary foreground reads can finish before the end of a response. Each timing is one observation on this fixture.
+
+All 78 Android 15 instrumentation tests passed. The signed ARM64 APK upgraded a Galaxy S23 Ultra from r29 to r30 in place, with version code 1005650. [Request timings, fixture and full-file digest](measurements/api35-r30-mihon-prefetch-recovery.json)
 
 ### Mihon chapter startup
 

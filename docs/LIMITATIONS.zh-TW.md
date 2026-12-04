@@ -3,7 +3,7 @@
 
 [English](LIMITATIONS.md) · [繁體中文使用指南](USER_GUIDE.zh-TW.md)
 
-r24 可將直接 Google Drive 連線提供給使用 Android 檔案選擇器的 App，支援普通寫入與受管理寫入。以下保留 r24 當時的行為。後續簽署版增加 EhViewer 私有封面（r26）、可自訂的編號圖片預取張數（r27）與 Mihon 目前章節的整章預讀（r28）。r29 會等待開章讀取穩定再開始背景下載。[後續版本實測](VALIDATION.zh-TW.md#mihon-chapter-startup)
+r24 可將直接 Google Drive 連線提供給使用 Android 檔案選擇器的 App，支援普通寫入與受管理寫入。以下保留 r24 當時的行為。後續簽署版增加 EhViewer 私有封面（r26）、可自訂的編號圖片預取張數（r27）與 Mihon 目前章節的整章預讀（r28）。r29 會等待開章讀取穩定再開始背景下載。r30 在暫時性讀取錯誤後可以重試。[後續版本實測](VALIDATION.zh-TW.md#mihon-chapter-startup)
 
 <a id="switching-drive-modes"></a>
 

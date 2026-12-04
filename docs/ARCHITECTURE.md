@@ -3,7 +3,7 @@
 
 [繁體中文](ARCHITECTURE.zh-TW.md)
 
-The public source tree implements the r24 baseline. The reading section identifies the additional behavior in later builds through r29.
+This page describes how the public build handles Drive files, reader requests and the on-device cache.
 
 The Android DocumentsProvider owns the SAF tree and proxy file descriptors. Kotlin forwards metadata, offset-based reads/writes and file mutations to an in-process Go bridge. rclone supplies the filesystem backend, directory cache, Drive transport and sparse VFS content cache. Private app storage holds the cache and encrypted configuration. No companion server is required.
 
@@ -24,6 +24,8 @@ The provider handles size queries and offset-based reads through proxy descripto
 **Numbered page images.** The optional image predictor recognizes three consecutive numbered pages when the first successful foreground read on each read-only descriptor starts at offset zero. In r24 it uses the directory listing returned to that caller. From r25 it can also resolve the next numbered siblings on demand under the same grant. A single worker reads ahead one image at a time up to the chosen window. Overlapping predictions reuse completed work. EhViewer also manages its own in-app image preload. [Image and cover settings](PROFILES.md)
 
 **Mihon chapters (r28 onward).** A read-only CBZ opened by stock Mihon can start a separate background worker. In r29 its first successful read starts a five-second grace period. Further startup reads extend the deadline as needed to leave one second of quiet. Opening another chapter also makes existing background work yield. Android reports file access to RSAF, while decoding and drawing happen inside Mihon. When the deadlines pass and foreground I/O is idle, the worker fills missing ranges of at most 256 KiB in the same private VFS file. Each step rechecks the reader's grant and connection settings. The native cache verifies that the archive is still clean and has no active writer before committing the bytes. The worker stops scheduling work for a chapter when Mihon releases its last descriptor. [Chapter settings](PROFILES.md#preload-a-mihon-cbz-chapter) · [First-page validation](VALIDATION.md#mihon-chapter-startup)
+
+If a second reader refreshes the Drive object during a range request, RSAF discards that response. A matching Drive ID and fingerprint on a clean cache entry allow a fresh request for the gap. A replacement object, active writer or pending modification stops the operation.
 
 **EhViewer download covers (r26 onward).** A separate index can retain existing `.thumb` files from the chosen library in private storage. EhViewer can read a saved cover after ordinary clean VFS data is evicted or its directory listing expires. Other media apps do not see these files through Android's media library. [Cover refresh and removal](PROFILES.md#keep-ehviewer-download-covers-on-the-device)
 

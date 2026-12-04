@@ -3,7 +3,7 @@
 
 [繁體中文](BUILD.zh-TW.md)
 
-Build this fork from the revision you want to test. The reader update history describes separately signed builds, including r29. When comparing an APK with a checkout, use the full `commit` from that APK's `BUILD.json`. [Signed reader test results](VALIDATION.md#mihon-chapter-startup)
+To build the source used for the signed r30 APK, check out the full `commit` from its `BUILD.json` and update the submodule. Verify downloads against the accompanying `SHA256SUMS`. [r30 release](https://github.com/doyleyeh/RSAF-Low-Latency/releases/tag/v4.18-ll.r30)
 
 ## Clean checkout
 

@@ -25,18 +25,18 @@ RSAF 讓使用 Android 系統檔案選擇器的 App 開啟、儲存或管理 rcl
 
 若 App 只接受 `/storage/emulated/0/…` 這類本機路徑、只用 Android 相片挑選器，或只能輸入網址，這些入口無法直接選取 RSAF。若另有「瀏覽」或「檔案」，可從那裡開啟系統檔案選擇器。App 也可能限制系統選擇器可顯示的檔案類型或位置。有些 App 的「匯入」只會將檔案複製到私有空間，之後在 App 裡編輯時，原本的 Drive 檔案不一定會跟著更新。
 
-## 簽署版 r26～r29 的閱讀功能
+## 在 Mihon 與 EhViewer 閱讀
 
-這個公開原始碼版本採用較早的 r24 閱讀實作。操作前可先確認手機上的 APK 版本，對照以下功能。[建置與版本核對](docs/BUILD.zh-TW.md)
+r30 的簽署 APK 與對應原始碼可從同一個版本頁取得。一般 ARM64 手機請選擇檔名含有 `arm64-v8a-release.apk` 的檔案。[下載 APK](https://github.com/doyleyeh/RSAF-Low-Latency/releases/tag/v4.18-ll.r30)
 
 - **Mihon 的 CBZ 章節（r28 起）。** 維持 Mihon 既有的 Drive 資料夾授權，在 RSAF 的 **效能與快取 → 預讀 Mihon 整個章節** 打開開關，按 **Apply profile**。若連線使用原版寫入，也要啟用「使用原版寫入時預取圖片」和 full VFS 快取。RSAF 會在未計量網路上將目前章節缺少的位元組補進私有儲存空間，再由 Mihon 解壓、解碼和顯示。[章節預讀操作](docs/USER_GUIDE.zh-TW.md#read-a-mihon-chapter-from-google-drive)
 - **EhViewer 的封面與頁面。** r26 起可在「效能與快取」選取 EhViewer 下載總目錄，掃描各圖庫的 `.thumb` 並保留私有封面。清除一般快取後，封面仍可使用。r27 起可將獨立編號圖片的預取張數設為任意非負整數，例如 17。設為 0 會停用圖片預取。Mihon 的整章開關獨立運作。[封面和預取設定](docs/PROFILES.zh-TW.md)
 
-r29 首次成功讀到章節資料後至少等 5 秒，且距最後一次啟動讀取至少 1 秒，才開始整章預讀。兩段時間重疊計算。在原版 Mihon 和 77 MB 測試章節的兩次模擬 Drive 測試，都在首次確認第一頁顯示後約 3.9 秒才發出第一筆背景請求。一次補完整章，重開兩個 App 後仍可直接顯示未讀頁。另一次讀到約 55 MB 就停止，原因尚未確認。[實測數據與限制](docs/VALIDATION.zh-TW.md#mihon-chapter-startup)
+r30 沿用 r29 的開章等待時間。第一次成功讀取後至少等 5 秒，且距離最近一次啟動讀取至少 1 秒，兩段時間重疊計算。遇到暫時性讀取錯誤時，只要 Mihon 仍開著章節，RSAF 就會從上次確認的位置重試。已完成的區段保留在私有快取，翻頁仍有優先權。[中斷與續讀實測](docs/VALIDATION.zh-TW.md#mihon-prefetch-recovery)
 
 ## 連上 Google Drive
 
-1. **安裝。** 登入 GitHub，開啟目標版本綠勾的 Actions 紀錄，在 **Artifacts** 下載 `rsaf-low-latency-…` 並解壓，選適用架構的 debug APK（多數現代手機選 ARM64）。就地更新需要相同套件名稱和簽署憑證。[Android 測試版建置](https://github.com/doyleyeh/RSAF-Low-Latency/actions/workflows/ci.yml)
+1. **安裝。** 從版本頁下載已簽署的 ARM64 或通用版 APK。覆蓋安裝既有版本時，套件名稱與簽署憑證必須相同。[r30 下載](https://github.com/doyleyeh/RSAF-Low-Latency/releases/tag/v4.18-ll.r30)
 2. **連線。** 在 RSAF 首頁點 **Connect Google Drive**，替連線取名，例如 `MyDrive`，再點 **Choose Google account**。若只想顯示某個資料夾，可在 **Drive folder ID (optional)** 填入 Drive 網址中 `/folders/` 後的 ID。這會縮小 RSAF 顯示的範圍，Google 授予的權限仍是 Drive 讀寫。手機登入需要發行者已向 Google 登記這個 APK 的套件名稱和簽署憑證。未登記的版本可匯入已授權的加密 rclone 設定，自行簽署時也可自行登記。[連線指南](docs/SETUP.zh-TW.md)
 3. **在 App 選檔案或資料夾。** 先回 RSAF 首頁，點連線名稱 → **開啟遠端儲存**，確認可看到預期的檔案。然後從要使用的 App 點「開啟」、「另存新檔」或「選擇資料夾」，在系統選擇器側邊欄選 `MyDrive`。開檔時點選檔案，另存時輸入檔名。若要授權整個子資料夾，進入該資料夾後點 **使用這個資料夾 → 允許**。
 4. **確認能讀也能寫。** 例如在支援 SAF 的文字編輯器另存 `rsaf-test.txt`，寫入一段容易辨認的文字並關檔。要確認雲端已收到，可以在另一台裝置直接從 Drive 開啟並核對內容。同機另一個 App 能開啟檔案，只能證明檔案已在手機上可讀。[完整使用指南](docs/USER_GUIDE.zh-TW.md)

@@ -15,25 +15,25 @@ Upstream RSAF already provides the picker integration and rclone backends. This 
 |---|---|
 | Edits documents or exports backups | A new export can use either upload mode. If the app repeatedly saves the same document, stock uploads can overwrite an intervening edit. Managed uploads check the existing file and preserve the new bytes if a replacement cannot be verified. |
 | Browses or organizes files | A SAF file manager can list folders and request create, rename, copy, move or delete operations where the backend supports them. Deleting a cloud file here can delete it in Drive. |
-| Reads a sequence of separate images | With image prefetch enabled, reading the beginning of three consecutive numbered files can warm upcoming images. For example, `001.webp` through `003.webp` can warm `004.webp`. The r24 implementation also needs the app to list the folder. |
+| Reads a sequence of separate images | With image prefetch enabled, reading the beginning of three consecutive numbered files can warm upcoming images. For example, `001.webp` through `003.webp` can warm `004.webp`. It can also resolve the next numbered filename under the same folder grant. |
 | Opens a ZIP or CBZ archive | The app sees one file and can seek within it. Full read caching can reuse previously fetched byte ranges. The app controls when to open the next archive. |
 
 Image prefetch accepts JPEG, PNG, WebP, GIF and AVIF files up to 5 MiB each. It waits for a stable, validated, unmetered network and enabled transfers. A cache can contain only part of a file. Keep a local copy of anything you need to open fully offline. [Read caching and prefetch](docs/PROFILES.md)
 
-## Reading on signed builds r26–r29
+## Reading with Mihon and EhViewer
 
-The public source in this checkout uses the earlier r24 reader implementation. Check the installed APK version when following these instructions. [Build and version information](docs/BUILD.md)
+The r30 release includes signed APKs and the matching source revision. For an ARM64 phone, choose the file ending in `arm64-v8a-release.apk`. [Download the APK](https://github.com/doyleyeh/RSAF-Low-Latency/releases/tag/v4.18-ll.r30)
 
 - **Mihon CBZ chapters (r28+).** Keep Mihon pointed at its Drive folder. In RSAF, enable **Performance and cache → Prefetch whole chapters in Mihon** and tap **Apply profile**. Standard Drive uploads also require **Prefetch images with stock uploads** and full VFS caching. RSAF fills missing bytes of the open chapter in private storage. In r29 it waits at least five seconds after the first successful read and one second after the latest startup read. The timers overlap. Mihon decodes and displays the page. [Reader setup](docs/USER_GUIDE.md#read-a-mihon-chapter-from-google-drive)
 - **EhViewer downloads.** On r26 and later, select the parent gallery folder under **EhViewer offline covers** to save the existing `.thumb` files privately. The saved covers survive **Clear safe cache**. On r27 and later you can enter any nonnegative whole number for the numbered-image window, such as 17. Zero disables image prefetch. Mihon's chapter option works independently. [Cover and image settings](docs/PROFILES.md)
 
-In two r29 trials with stock Mihon 0.21.3 and a 77 MB synthetic chapter, the first background request came about 3.9 seconds after the first confirmed page image. One run cached the entire chapter and reopened an unread page with zero new media downloads. The other stopped at about 55 MB. [Measurements and limitations](docs/VALIDATION.md#mihon-chapter-startup)
+r30 keeps the r29 startup delay. The five seconds after the first successful read and the one second after the latest startup read overlap. If a background read is interrupted while Mihon still has the chapter open, RSAF retries from the last confirmed offset. Completed ranges stay in its private cache, and foreground page reads keep priority. [Recovery test](docs/VALIDATION.md#mihon-prefetch-recovery)
 
 <a id="connect-a-library"></a>
 
 ## Connect storage and try a file
 
-For a test install, sign in to GitHub, open a successful build and download its `rsaf-low-latency-…` artifact. Unzip it and install the debug APK for your phone, usually ARM64. An in-place update requires the same package name and signing certificate. [Android builds](https://github.com/doyleyeh/RSAF-Low-Latency/actions/workflows/ci.yml)
+Install the signed ARM64 APK for a recent phone, or the universal APK for another supported architecture. An in-place update requires the same package and signing certificate. [r30 downloads](https://github.com/doyleyeh/RSAF-Low-Latency/releases/tag/v4.18-ll.r30)
 
 1. **Connect Drive.** Tap **Remotes → Connect Google Drive**, name the connection, choose your account and approve access. An optional folder ID limits what RSAF exposes. Phone sign-in requires a registered APK package and signing certificate. You can also import an authorized desktop rclone configuration. [Drive setup](docs/SETUP.md)
 2. **Open a file.** In your app, choose **Open**. Select the RSAF connection from the Android picker’s side menu, then a file your app supports. If you see only a photo gallery, look for **Browse** or **Files**. To browse from RSAF itself, tap the connection name and **Open remote**.
@@ -51,7 +51,7 @@ Open **Remotes → your connection name → Behavior**. **Use Drive performance 
 | ③ Managed uploads with image prefetch | On | Hidden | On, positive window |
 | ④ Managed uploads without image prefetch (fresh install default) | On | Hidden | Off, or window 0 |
 
-For **①**, turn off both connection switches, starting with **Use Drive performance profile**. For the global column, open **Configuration → Performance and cache**, choose a preset, set **Enable speculative image prefetch** and **Image prefetch window (0 disables)**, then tap **Apply profile**. This affects every eligible connection. The r24 window accepts up to five pages. [Presets and cache budgets](docs/PROFILES.md)
+For **①**, turn off both connection switches, starting with **Use Drive performance profile**. For the global column, open **Configuration → Performance and cache**, choose a preset, set **Enable speculative image prefetch** and **Image prefetch window (0 disables)**, then tap **Apply profile**. This affects every eligible connection. The window accepts any nonnegative whole number. [Presets and cache budgets](docs/PROFILES.md)
 
 Before changing upload mode, close files, finish transfers and resolve protected work **across RSAF**. For different modes in two apps, create two named direct Drive connections and select one in each app.
 

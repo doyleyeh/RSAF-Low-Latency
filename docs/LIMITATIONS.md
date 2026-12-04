@@ -3,7 +3,7 @@
 
 [English setup and mode table](../README.md) · [繁體中文](LIMITATIONS.zh-TW.md)
 
-This page records the r24 implementation. The signed reader builds subsequently added private EhViewer covers (r26), a customizable image window (r27), and prefetch of the current Mihon CBZ (r28). In r29, opening reads get priority before chapter prefetch starts. [Signed-build measurements and remaining limits](VALIDATION.md#mihon-chapter-startup)
+This page records the r24 implementation. The signed reader builds subsequently added private EhViewer covers (r26), a customizable image window (r27), and prefetch of the current Mihon CBZ (r28). In r29, opening reads get priority before chapter prefetch starts. r30 can retry interrupted chapter reads. [Signed-build measurements and remaining limits](VALIDATION.md#mihon-chapter-startup)
 
 ## Switching Drive modes
 

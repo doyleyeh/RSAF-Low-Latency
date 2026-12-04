@@ -11,6 +11,7 @@
 
 | 版本 | 變更 |
 |---|---|
+| **4.18.r30** | 遇到暫時性讀取錯誤時，只要 Mihon 仍開著章節，RSAF 就會從上次確認的位置重試。已完成的區段保留在私有快取，翻頁仍有優先權。[中斷與續讀實測](docs/VALIDATION.zh-TW.md#mihon-prefetch-recovery) |
 | **4.18.r29** | 開章時優先讓 Mihon 載入目前頁面。從第一次成功讀到 CBZ 的資料起至少等五秒，而且最近一秒沒有新的啟動讀取，RSAF 才開始整章預讀。兩段等待時間可以重疊，Mihon 自行解碼並顯示頁面。[開章實測（英文）](docs/VALIDATION.md#mihon-chapter-startup) |
 | **4.18.r28** | 新增可單獨啟用的「預讀 Mihon 整個章節」。用 Mihon 開啟 Drive 上的 CBZ 後，RSAF 可趁前景讀取空檔，把章節缺少的檔案區段補進裝置的私有快取。[Mihon 設定與操作](docs/USER_GUIDE.zh-TW.md) |
 | **4.18.r27** | EhViewer 編號圖片的預取張數可自訂為任意非負整數，例如 17，設為 0 即關閉。此數值只作用於編號圖片。[預取設定](docs/PROFILES.zh-TW.md) |

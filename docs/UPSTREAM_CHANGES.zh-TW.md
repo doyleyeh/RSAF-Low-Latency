@@ -3,7 +3,7 @@
 
 [English](UPSTREAM_CHANGES.md) · [繁體中文首頁](../README.zh-TW.md)
 
-公開原始碼對應 r24，包含至 025 號的原生修補。下表另外列出維護支援離線封面或 Mihon 章節預讀的後續版本時應執行的測試。
+修補 026 提供 Mihon 章節的原生區段預讀。更新 rclone 時，請測試讀取中斷、快取物件重新整理，以及有寫入者時的處理。
 
 這個分支以 RSAF v4.18 與 rclone v1.76.0 為起點。更新時請保留上游 Git 歷史及固定版本的 Go 子模組。Android 命名空間維持與上游原始碼相容，安裝後的 App 與 DocumentsProvider 則各有獨立識別名稱。
 
@@ -28,6 +28,7 @@
 | `002-drive-safe-commit.patch` | 預先配置的物件 ID、依雜湊核對上傳結果、二進位檔案的條件式更新及模擬並行修改的媒體測試 |
 | `003-interrupted-writer.patch` | 捨棄中斷的寫入後，檢查仍開啟的快取描述符、可復原的條件，以及原路徑是否仍可見 |
 | `010-drive-oauth.patch` | 為使用 Android 帳號的 Drive 連線建立用戶端。從電腦匯入的登入設定仍使用 rclone 的 OAuth 用戶端 |
+| `026-prefetch-clean-chapter-ranges.patch` | 如果另一個讀取者在下載途中重新整理了同一個 Drive 檔案，RSAF 會丟棄該次回應。原生層會核對 Drive ID、檔案指紋及快取狀態；條件仍相符時才允許重試。檔案被替換、正在寫入或有待寫回的變更時會停止。 |
 
 在包含整章預讀的原始碼版本（r28 起），應另外驗證前景預讀啟用時的背景區段大小、同時開啟檔案的快取預算，以及有待寫回資料或寫入者時會停止填入預讀資料。r29 還應檢查切換新章節時，開章的前景讀取會優先處理。[Mihon 實測](VALIDATION.zh-TW.md#mihon-chapter-startup)
 

@@ -1,0 +1,114 @@
+{
+  "test": "Stock Mihon via Android SAF and a loopback synthetic Google Drive",
+  "android": 15,
+  "stockMihonVersion": "0.21.3",
+  "stockMihonApkSha256": "ec762db5e17d334a2dc0adf6c6ae9aec400499217e7625e8b7fbd40a86887671",
+  "rsaftiming": "Read-only direct Drive cache, whole-chapter setting on, validated unmetered Wi-Fi; cache cleared before the timed chapter open",
+  "beforeBuild": "4.18.r29.g260fc66",
+  "afterBuild": "4.18.r30.g41438f9",
+  "originalAfterReleaseX86_64Sha256": "11e0def4e285622163d817792f3f4523fcfc5627f441b9ba8b5d67f61adf2c00",
+  "fixture": {
+    "sizeBytes": 77014139,
+    "sha256": "92106f9884b6505ade215431de727a8ade576ef7327ae092748d7bd850c405c1",
+    "pages": 10,
+    "heavyPages": [
+      6,
+      9
+    ],
+    "rangeBytes": 262144,
+    "injectedAfterBytes": 131072
+  },
+  "cases": [
+    {
+      "case": "r29-on-one-interrupted-response",
+      "firstPageSeconds": 3.566,
+      "firstBackgroundAfterFirstFrameSeconds": 2.775,
+      "fullyCompletedResponseCoverageBytes": 12649595,
+      "bytesObservedIncludingPartialResponses": 27198587,
+      "size": 77014139,
+      "injectedHalfBodies": 1,
+      "firstIssueCursor": 3928064,
+      "secondsIdleBeforeExit": 38.76,
+      "screenshotPageAtEnd": 1,
+      "sameRangeAttemptsSecondsAfterTap": [
+        8.361
+      ],
+      "sameRangeResponseBytes": [
+        131072
+      ],
+      "sameRangeResponsesCompleted": [
+        false
+      ],
+      "secondsFromTapToLastCompletedMediaResponse": 7.992
+    },
+    {
+      "case": "r30-on-one-interrupted-response",
+      "firstPageSeconds": 3.748,
+      "firstBackgroundAfterFirstFrameSeconds": 2.798,
+      "fullyCompletedResponseCoverageBytes": 70726779,
+      "bytesObservedIncludingPartialResponses": 77014139,
+      "size": 77014139,
+      "injectedHalfBodies": 1,
+      "firstIssueCursor": 3928064,
+      "secondsIdleBeforeExit": 0.72,
+      "screenshotPageAtEnd": 1,
+      "sameRangeAttemptsSecondsAfterTap": [
+        8.487,
+        9.681
+      ],
+      "sameRangeResponseBytes": [
+        131072,
+        262144
+      ],
+      "sameRangeResponsesCompleted": [
+        false,
+        true
+      ],
+      "secondsFromTapToLastCompletedMediaResponse": 38.525
+    },
+    {
+      "case": "r30-on-healthy",
+      "firstPageSeconds": 1.97,
+      "firstBackgroundAfterFirstFrameSeconds": 3.891,
+      "fullyCompletedResponseCoverageBytes": 69678203,
+      "bytesObservedIncludingPartialResponses": 77014139,
+      "size": 77014139,
+      "injectedHalfBodies": 0,
+      "firstIssueCursor": null,
+      "secondsIdleBeforeExit": 0.87,
+      "screenshotPageAtEnd": 1,
+      "sameRangeAttemptsSecondsAfterTap": [],
+      "secondsFromTapToLastCompletedMediaResponse": 29.703
+    }
+  ],
+  "androidFailureClassification": "Range errno=5 at byte 3928064, retry 1",
+  "postRestart": {
+    "mediaBlockedBeforeRestart": true,
+    "restartedApps": [
+      "Mihon",
+      "RSAF"
+    ],
+    "previouslyUnreadPage": 6,
+    "positivePageColorSamples": 6238,
+    "page6Seconds": 2.664,
+    "newMediaGetsIncludingReopen": 0,
+    "fullArchiveFollowup": {
+      "bytes": 77014139,
+      "matchesFixtureSha256": true,
+      "newMediaGets": 0,
+      "takenAfterColdReopenAndUnreadPage": true,
+      "actualSha256": "92106f9884b6505ade215431de727a8ade576ef7327ae092748d7bd850c405c1"
+    }
+  },
+  "priorNaturalStall": {
+    "r29RecordedUniqueBytesIncludingPartialRanges": 54981755,
+    "r29ChapterBytes": 77014139,
+    "firstRecordedAppFreezeSecondsAfterLastMedia": 111,
+    "cause": "No errno was recorded in that historical run. The injected short body is a separate controlled reproducer."
+  },
+  "notes": [
+    "All measurements use synthetic data. Times are from one emulator per case and do not predict device or Drive throughput.",
+    "Coverage from completed responses merges only whole, successfully emitted HTTP ranges. Ordinary foreground VFS reads can use part of a response before closing it. The independent whole-file digest after blocking media tests the retained cache.",
+    "The final loopback RSAF APK had its Drive endpoint constants redirected to the synthetic host and was test-signed. Stock Mihon remained unmodified."
+  ]
+}

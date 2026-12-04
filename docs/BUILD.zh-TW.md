@@ -3,7 +3,7 @@
 
 [English](BUILD.md) · [繁體中文首頁](../README.zh-TW.md)
 
-請先選定要測試的提交，再從這份原始碼建置。版本紀錄中的 r29 等閱讀版本另有簽署建置。要核對某個 APK 與原始碼，請依該 APK 隨附 `BUILD.json` 的完整 `commit` 查找。[簽署閱讀版本的測試結果](VALIDATION.md#mihon-chapter-startup)
+要建置與 r30 簽署 APK 相同的原始碼，請切換到版本頁所附 `BUILD.json` 的完整 `commit`，並更新子模組。使用 `SHA256SUMS` 核對下載檔案。[r30 發行版](https://github.com/doyleyeh/RSAF-Low-Latency/releases/tag/v4.18-ll.r30)
 
 <a id="clean-checkout"></a>
 

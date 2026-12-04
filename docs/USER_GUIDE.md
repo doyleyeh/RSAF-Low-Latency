@@ -153,7 +153,9 @@ From r28, for chapters stored as `.cbz` files, RSAF can use the time you spend r
 2. Open **Configuration → Performance and cache**, turn on **Prefetch whole chapters in Mihon**, and tap **Apply profile**. This setting works even with the numbered-image prefetch window set to zero.
 3. Open a downloaded CBZ or a local-source CBZ in Mihon on an unmetered connection. Leave the chapter open while you read.
 
-In r29, RSAF waits at least five seconds after Mihon's first successful archive read and at least one second after its latest startup read. The two waits overlap. Mihon decodes and draws the page itself. RSAF can observe its file reads, so the exact moment the first page appears varies. After startup, RSAF yields to foreground reads between background requests.
+From r29 onward, RSAF waits at least five seconds after Mihon's first successful archive read and at least one second after its latest startup read. The two waits overlap. Mihon decodes and draws the page itself. RSAF can observe its file reads, so the exact moment the first page appears varies. After startup, RSAF yields to foreground reads between background requests.
+
+If a background read is interrupted while Mihon still has the chapter open, RSAF retries from the last confirmed offset. Completed ranges stay in its private cache, and foreground page reads keep priority.
 
 The CBZ stays on Drive. RSAF caches its bytes in private phone storage outside Android's photo library. When you jump ahead, Mihon can read any cached part locally and decode the page. Closing the chapter's last open handle stops further prefetch. Clean cached bytes can be evicted as they age or space runs low. [Chapter startup measurements](VALIDATION.md#mihon-chapter-startup) · [Troubleshoot chapter prefetch](TROUBLESHOOTING.md#mihon-pages-still-need-drive-while-reading)
 
