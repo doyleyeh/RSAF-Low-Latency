@@ -38,6 +38,14 @@ type performanceSpec struct {
 	PrefetchWindow                                                                    int
 }
 
+func (s performanceSpec) valid() bool {
+	return s.CacheMaxBytes >= 256<<20 && s.CacheMaxBytes <= 20<<30 &&
+		s.Transfers >= 1 && s.Transfers <= 32 && s.CleanupSeconds >= 1 &&
+		s.CacheMaxAgeSeconds >= 1 && s.MinFreeBytes >= 0 && s.ReadAheadBytes >= 0 &&
+		s.WriteBackSeconds >= 0 && s.DirCacheSeconds >= 0 && s.PollSeconds >= 0 &&
+		s.PrefetchWindow >= 0
+}
+
 type driveMode int
 
 const (
@@ -129,16 +137,16 @@ func configureReadCache(opt *vfscommon.Options, advanced vfsOverrides, s perform
 	if _, set := advanced["vfs_cache_max_size"]; !set || opt.CacheMaxSize <= 0 || int64(opt.CacheMaxSize) > s.CacheMaxBytes {
 		opt.CacheMaxSize = rfs.SizeSuffix(s.CacheMaxBytes)
 	}
-}
-
-func configureDriveOpts(opt *vfscommon.Options, advanced vfsOverrides, s performanceSpec) {
-	configureReadCache(opt, advanced, s)
 	if _, over := advanced["dir_cache_time"]; !over {
 		opt.DirCacheTime = rfs.Duration(time.Duration(s.DirCacheSeconds) * time.Second)
 	}
 	if _, over := advanced["poll_interval"]; !over {
 		opt.PollInterval = rfs.Duration(time.Duration(s.PollSeconds) * time.Second)
 	}
+}
+
+func configureDriveOpts(opt *vfscommon.Options, advanced vfsOverrides, s performanceSpec) {
+	configureReadCache(opt, advanced, s)
 	opt.WriteBack = rfs.Duration(time.Duration(s.WriteBackSeconds) * time.Second)
 	// Keep dirty recovery asynchronous, including when immediate dispatch was requested.
 	if opt.WriteBack == 0 {
@@ -166,7 +174,7 @@ func RbPerformanceConfigure(optionsJSON string, errOut *RbError) bool {
 		return false
 	}
 	s := input.performanceSpec
-	if s.CacheMaxBytes < 256<<20 || s.CacheMaxBytes > 20<<30 || s.Transfers < 1 || s.Transfers > 32 || s.CleanupSeconds < 1 || s.CacheMaxAgeSeconds < 1 || s.MinFreeBytes < 0 || s.ReadAheadBytes < 0 || s.WriteBackSeconds < 0 || s.DirCacheSeconds < 0 || s.PollSeconds < 0 || s.PrefetchWindow < 0 || s.PrefetchWindow > 10 {
+	if !s.valid() {
 		assignError(errOut, errors.New("invalid performance settings"), syscall.EINVAL)
 		return false
 	}

@@ -1,7 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: GPL-3.0-only -->
 <resources>
+    <string name="offline_covers_title">EhViewer offline covers</string>
+    <string name="offline_covers_hint">Choose the Drive folder that contains your downloaded galleries. RSAF keeps their existing .thumb covers in private storage for EhViewer and checks for updates daily on an unmetered network.</string>
+    <string name="offline_covers_select">Choose download folder</string>
+    <string name="offline_covers_saved">%1$s · %2$d covers saved on this device</string>
+    <string name="offline_covers_progress">Checking galleries · %1$d of %2$d</string>
+    <string name="offline_covers_pending">Waiting to refresh</string>
+    <string name="offline_covers_errors">Could not refresh %1$d items. You can retry when Drive is available and the device has free space.</string>
+    <string name="offline_covers_refresh">Refresh covers now</string>
+    <string name="offline_covers_remove">Remove saved covers</string>
+    <string name="offline_covers_remove_hint">Stop refreshing this folder and remove its offline cover copies from this device. Your galleries stay on Drive.</string>
+    <string name="offline_covers_wrong_folder">Choose your EhViewer downloads folder inside a Google Drive connection in RSAF.</string>
+    <string name="offline_covers_unavailable">Could not access saved covers.</string>
     <string name="performance_prefetch_opt_in">Enable speculative image prefetch</string>
+    <string name="performance_prefetch_pages">Image prefetch window (0 disables)</string>
+    <string name="performance_prefetch_nonnegative">Enter a whole number of pages, 0 or greater.</string>
     <string name="performance_title">Performance and cache</string>
     <string name="performance_summary">Drive cache profiles, storage usage and background uploads</string>
     <string name="performance_remote_enable">Use Drive performance profile</string>

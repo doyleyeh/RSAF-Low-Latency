@@ -5,6 +5,7 @@ import android.text.format.Formatter
 import android.system.ErrnoException
 import android.system.OsConstants
 import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -27,6 +28,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -49,6 +51,9 @@ import com.chiller3.rsaf.binding.rcbridge.RbError
 import com.chiller3.rsaf.extension.toException
 import com.chiller3.rsaf.R
 import com.chiller3.rsaf.binding.rcbridge.Rcbridge
+import com.chiller3.rsaf.rclone.CoverSyncJob
+import com.chiller3.rsaf.rclone.DriveCoverSource
+import com.chiller3.rsaf.rclone.OfflineCovers
 import com.chiller3.rsaf.rclone.PerformanceController
 import com.chiller3.rsaf.rclone.PerformanceField
 import com.chiller3.rsaf.rclone.PerformanceOptions
@@ -83,7 +88,9 @@ private fun PerformanceScreen(onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
     var saved by remember { mutableStateOf(PerformanceController.options) }
     var preset by rememberSaveable { mutableStateOf(saved.profile.name) }
-    var inputs by rememberSaveable { mutableStateOf(ArrayList(saved.values.map(Int::toString))) }
+    var inputs by rememberSaveable {
+        mutableStateOf(ArrayList(saved.values.map(Int::toString) + saved.prefetchPages.toString()))
+    }
     var prefetchEnabled by rememberSaveable { mutableStateOf(saved.prefetchEnabled) }
     var report by remember { mutableStateOf<Dashboard?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -95,9 +102,12 @@ private fun PerformanceScreen(onBack: () -> Unit) {
     var recoveryMessage by remember { mutableStateOf<String?>(null) }
     var message by rememberSaveable { mutableStateOf<String?>(null) }
     val profile = PerformanceProfile.valueOf(preset)
+    val prefetchInput = inputs.last()
+    val prefetchPages = remember(prefetchInput) { prefetchInput.toBigIntegerOrNull()?.takeIf { it.signum() >= 0 } }
     val draft = remember(preset, inputs, saved.paused, prefetchEnabled) {
         runCatching {
-            PerformanceOptions(profile, inputs.map(String::toInt), saved.paused, prefetchEnabled)
+            PerformanceOptions(profile, inputs.dropLast(1).map(String::toInt), saved.paused,
+                prefetchEnabled, requireNotNull(prefetchPages))
         }.getOrNull()
     }
 
@@ -344,6 +354,7 @@ private fun PerformanceScreen(onBack: () -> Unit) {
             OutlinedButton(onClick = { submit { PerformanceController.action("clearSafe") } }, enabled = !busy) {
                 Text(stringResource(R.string.performance_clear))
             }
+            OfflineCoverSettings()
             OutlinedButton(onClick = ::listRecoveryFiles, enabled = !busy && saved.paused) {
                 Text(stringResource(R.string.performance_recovery))
             }
@@ -366,7 +377,7 @@ private fun PerformanceScreen(onBack: () -> Unit) {
             for (choice in PerformanceProfile.entries) {
                 FilterChip(selected = choice == profile, enabled = !busy, onClick = {
                     preset = choice.name
-                    inputs = ArrayList(choice.defaults().map(Int::toString))
+                    inputs = ArrayList(choice.defaults().map(Int::toString) + choice.defaultPrefetchPages.toString())
                 }, label = { Text(choice.label) })
             }
             FilterChip(selected = prefetchEnabled, enabled = !busy,
@@ -382,6 +393,12 @@ private fun PerformanceScreen(onBack: () -> Unit) {
                     singleLine = true, enabled = !busy, isError = !valid,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
             }
+            OutlinedTextField(value = prefetchInput, onValueChange = { updated ->
+                inputs = ArrayList(inputs).also { it[it.lastIndex] = updated }
+            }, modifier = Modifier.fillMaxWidth(), label = { Text(stringResource(R.string.performance_prefetch_pages)) },
+                supportingText = if (prefetchPages != null) null else { { Text(stringResource(R.string.performance_prefetch_nonnegative)) } },
+                singleLine = true, enabled = !busy, isError = prefetchPages == null,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
             if (draft == null) Text(stringResource(R.string.performance_invalid))
             message?.let { Text(it) }
             Button(onClick = { draft?.let { submit { PerformanceController.apply(it) } } },
@@ -389,5 +406,112 @@ private fun PerformanceScreen(onBack: () -> Unit) {
                 Text(stringResource(R.string.performance_save))
             }
         }
+    }
+}
+
+@Composable
+private fun OfflineCoverSettings() {
+    val context = LocalContext.current
+    val resources = LocalResources.current
+    val owner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
+    val status by CoverSyncJob.status.collectAsState()
+    var root by remember { mutableStateOf<String?>(null) }
+    var count by remember { mutableStateOf(0) }
+    var pending by remember { mutableStateOf(false) }
+    var loaded by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var remove by rememberSaveable { mutableStateOf(false) }
+    var message by remember { mutableStateOf<String?>(null) }
+
+    suspend fun reload() {
+        val state = withContext(Dispatchers.IO) {
+            val store = OfflineCovers.selected(context)
+            Triple(store?.root, store?.count ?: 0, CoverSyncJob.pending(context))
+        }
+        root = state.first
+        count = state.second
+        pending = state.third
+        loaded = true
+    }
+    LaunchedEffect(owner) {
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                try {
+                    reload()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    loaded = false
+                    message = resources.getString(R.string.offline_covers_unavailable)
+                }
+                delay(2_000)
+            }
+        }
+    }
+    fun change(action: () -> Unit) {
+        if (busy) return
+        busy = true
+        message = null
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { action() }
+                reload()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                message = e.localizedMessage ?: resources.getString(R.string.offline_covers_unavailable)
+            } finally {
+                busy = false
+            }
+        }
+    }
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
+        if (tree != null) change {
+            require(tree.authority == BuildConfig.DOCUMENTS_AUTHORITY && DocumentsContract.isTreeUri(tree)) {
+                resources.getString(R.string.offline_covers_wrong_folder)
+            }
+            val id = DocumentsContract.getTreeDocumentId(tree)
+            require(DriveCoverSource.supports(id)) {
+                resources.getString(R.string.offline_covers_wrong_folder)
+            }
+            OfflineCovers.get(context).select(id)
+            CoverSyncJob.enqueue(context)
+        }
+    }
+    Text(stringResource(R.string.offline_covers_title), style = MaterialTheme.typography.titleMedium)
+    Text(stringResource(R.string.offline_covers_hint))
+    val selected = root
+    if (selected == null) {
+        OutlinedButton(enabled = loaded && !busy, onClick = { pick.launch(null) }) {
+            Text(stringResource(R.string.offline_covers_select))
+        }
+    } else {
+        val folder = selected.substringAfter(':').substringAfterLast('/').ifEmpty { selected.substringBefore(':') }
+        Text(stringResource(R.string.offline_covers_saved, folder, count))
+        if (status.running) {
+            Text(stringResource(R.string.offline_covers_progress, status.processed, status.total))
+        } else if (pending) {
+            Text(stringResource(R.string.offline_covers_pending))
+        }
+        if (status.errors > 0) Text(stringResource(R.string.offline_covers_errors, status.errors))
+        OutlinedButton(enabled = !busy && !status.running, onClick = { change { CoverSyncJob.enqueue(context) } }) {
+            Text(stringResource(R.string.offline_covers_refresh))
+        }
+        TextButton(enabled = !busy, onClick = { remove = true }) { Text(stringResource(R.string.offline_covers_remove)) }
+    }
+    message?.let { Text(it) }
+    if (remove && selected != null) {
+        AlertDialog(onDismissRequest = { remove = false },
+            title = { Text(stringResource(R.string.offline_covers_remove)) },
+            text = { Text(stringResource(R.string.offline_covers_remove_hint)) },
+            confirmButton = { TextButton(onClick = {
+                remove = false
+                change {
+                    OfflineCovers.get(context).select(null)
+                    CoverSyncJob.cancel(context)
+                }
+            }) { Text(stringResource(R.string.offline_covers_remove)) } },
+            dismissButton = { TextButton(onClick = { remove = false }) { Text(stringResource(android.R.string.cancel)) } })
     }
 }

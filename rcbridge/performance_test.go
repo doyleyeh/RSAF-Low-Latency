@@ -23,9 +23,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestPrefetchWindowAcceptsNonnegativeValues(t *testing.T) {
+	spec := getPerformanceSpec()
+	for _, window := range []int{0, 1, 5, 17, 100000} {
+		spec.PrefetchWindow = window
+		require.True(t, spec.valid(), "window %d", window)
+	}
+	spec.PrefetchWindow = -1
+	require.False(t, spec.valid())
+}
+
 type countedMediaFs struct {
 	fs.Fs
 	opens atomic.Int32
+	lists atomic.Int32
 }
 
 type countedMediaObject struct {
@@ -39,6 +50,7 @@ func (o countedMediaObject) Open(ctx context.Context, options ...fs.OpenOption) 
 }
 
 func (f *countedMediaFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+	f.lists.Add(1)
 	entries, err := f.Fs.List(ctx, dir)
 	for i, e := range entries {
 		if obj, ok := e.(fs.Object); ok {
@@ -54,6 +66,67 @@ func (f *countedMediaFs) NewObject(ctx context.Context, name string) (fs.Object,
 		return nil, err
 	}
 	return countedMediaObject{obj, f}, nil
+}
+
+func TestStockDriveCoverReopenReusesDirectoryAndMedia(t *testing.T) {
+	storageTestConfig(t)
+	const section, remote, cover = "Gallery", "Gallery:", "album/.thumb"
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "album"), 0700))
+	source := filepath.Join(dir, cover)
+	require.NoError(t, os.WriteFile(source, []byte("original"), 0600))
+	backend, err := fs.NewFs(context.Background(), dir)
+	require.NoError(t, err)
+	f := &countedMediaFs{Fs: backend}
+	cache.Put(remote, f)
+	store := config.Data()
+	store.SetValue(section, "type", "drive")
+	store.SetValue(section, "rsaf:performance_disabled", "true")
+	store.SetValue(section, "rsaf:prefetch_with_stock_writes", "true")
+	store.SetValue(section, rsafVfsPrefix+"vfs_handle_caching", "0s")
+
+	read := func() string {
+		var fault RbError
+		entry := RbDocStat(remote+cover, &fault)
+		require.NotNil(t, entry, "%v", fault)
+		h := RbDocOpen(remote+cover, os.O_RDONLY, 0, &fault)
+		require.NotNil(t, h, "%v", fault)
+		defer func() { require.True(t, h.Close(&fault), "%v", fault) }()
+		buf := make([]byte, entry.Size)
+		require.Equal(t, len(buf), h.ReadAt(buf, len(buf), 0, &fault))
+		return string(buf)
+	}
+	require.Equal(t, "original", read())
+	lists, opens := f.lists.Load(), f.opens.Load()
+	require.Positive(t, lists)
+	require.Positive(t, opens)
+	// The stock mount's 5s directory lifetime used to discard metadata between visits.
+	time.Sleep(5100 * time.Millisecond)
+	require.Equal(t, "original", read())
+	require.Equal(t, lists, f.lists.Load(), "relisted gallery for already cached cover")
+	require.Equal(t, opens, f.opens.Load(), "redownloaded unchanged cover")
+
+	require.NoError(t, os.WriteFile(source, []byte("replacement"), 0600))
+	invalidateDocument(remote + cover)
+	require.Equal(t, "replacement", read())
+	require.Greater(t, f.lists.Load(), lists)
+	require.Greater(t, f.opens.Load(), opens)
+
+	// A remote can choose a shorter lifetime and rely on expiration instead of polling.
+	store.SetValue(section, rsafVfsPrefix+"dir_cache_time", "50ms")
+	store.SetValue(section, rsafVfsPrefix+"poll_interval", "0s")
+	RbCacheClearRemote(remote, false)
+	cache.Put(remote, f)
+	v, err := getVfs(remote)
+	require.NoError(t, err)
+	require.Equal(t, fs.Duration(50*time.Millisecond), v.Opt.DirCacheTime)
+	require.Zero(t, v.Opt.PollInterval)
+	require.Equal(t, "replacement", read())
+	require.NoError(t, os.Remove(source))
+	require.Eventually(t, func() bool {
+		var fault RbError
+		return RbDocStat(remote+cover, &fault) == nil && fault.Code == int(syscall.ENOENT)
+	}, time.Second, 20*time.Millisecond)
 }
 
 func TestStockDrivePrefetchReusesMediaAndOverwritesNormally(t *testing.T) {

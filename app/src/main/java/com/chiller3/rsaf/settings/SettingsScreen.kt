@@ -307,9 +307,6 @@ fun SettingsScreen(
             onSaveLogs = {
                 requestSafSaveLogs.launch(Logcat.FILENAME_DEFAULT)
             },
-            onAddInternalCacheRemote = {
-                viewModel.addInternalCacheRemote()
-            },
             isVfsCacheDirty = {
                 viewModel.isAnyVfsCacheDirty
             },
@@ -374,7 +371,6 @@ private fun SettingsContent(
     onSourceRepoOpen: () -> Unit,
     onVerboseRcloneLogsChange: (Boolean) -> Unit,
     onSaveLogs: () -> Unit,
-    onAddInternalCacheRemote: () -> Unit,
     isVfsCacheDirty: () -> Boolean,
     contentPadding: PaddingValues = PaddingValues(),
 ) {
@@ -670,22 +666,13 @@ private fun SettingsContent(
                 SwitchPreference(
                     checked = verboseRcloneLogs,
                     onCheckedChange = onVerboseRcloneLogsChange,
-                    shapes = BetterSegmentedShapes.top(),
+                    shapes = BetterSegmentedShapes.single(),
                     title = { Text(text = stringResource(R.string.pref_verbose_rclone_logs_name)) },
                     summary = { Text(text = stringResource(R.string.pref_verbose_rclone_logs_desc)) },
                     modifier = Modifier.animateItem(),
                 )
             }
 
-            item(key = "add_internal_cache_remote") {
-                Preference(
-                    onClick = onAddInternalCacheRemote,
-                    shapes = BetterSegmentedShapes.bottom(),
-                    title = { Text(text = stringResource(R.string.pref_add_internal_cache_remote_name)) },
-                    summary = { Text(text = stringResource(R.string.pref_add_internal_cache_remote_desc)) },
-                    modifier = Modifier.animateItem(),
-                )
-            }
         }
     }
 
@@ -793,7 +780,6 @@ private fun PreviewSettingsScreen() {
                 onSourceRepoOpen = {},
                 onVerboseRcloneLogsChange = {},
                 onSaveLogs = {},
-                onAddInternalCacheRemote = {},
                 isVfsCacheDirty = { false },
                 contentPadding = params.contentPadding,
             )

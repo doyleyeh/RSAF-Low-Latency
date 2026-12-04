@@ -7,6 +7,7 @@ package com.chiller3.rsaf
 
 import android.content.Context
 import android.database.Cursor
+import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.system.Os
@@ -14,7 +15,10 @@ import android.system.OsConstants
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.chiller3.rsaf.binding.rcbridge.Rcbridge
+import com.chiller3.rsaf.rclone.CoverIndexAccess
+import com.chiller3.rsaf.rclone.CoverStat
 import com.chiller3.rsaf.rclone.ImagePrefetch
+import com.chiller3.rsaf.rclone.OfflineCovers
 import com.chiller3.rsaf.rclone.PerformanceController
 import com.chiller3.rsaf.rclone.RcloneProvider
 import com.chiller3.rsaf.rclone.RcloneRpc
@@ -27,6 +31,7 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -202,6 +207,167 @@ class RcloneProviderTest {
         RcloneRpc.deleteRemote(remote)
         configureAlias(remote, rootDir.absolutePath)
         assertNotEquals(rootDoc, listedRootId(remote))
+    }
+
+    @Test
+    fun renamedCacheAliasAndItsWrappersRejectOldGrants() {
+        val alias = "$remote-cache"
+        val wrapper = "$remote-wrapper"
+        val ordinary = File(rootDir, "marker").apply { writeText("ordinary") }
+        val resolver = appContext.contentResolver
+        try {
+            configureAlias(alias, File(appContext.filesDir, "rclone").path)
+            configureAlias(wrapper, "$alias:")
+            val registry = JSONObject(File(appContext.noBackupFilesDir, "document-roots.json").readText())
+            val rootsUri = DocumentsContract.buildRootsUri(BuildConfig.DOCUMENTS_AUTHORITY)
+            val columns = arrayOf(DocumentsContract.Root.COLUMN_ROOT_ID)
+            val published = resolver.query(rootsUri, columns, null, null, null)!!.use { cursor ->
+                cursor.asSequence().map { it.getString(0) }.toSet()
+            }
+            assertTrue(remote in published)
+            for (name in listOf(alias, wrapper)) {
+                assertFalse(name in published)
+                val oldRoot = registry.getJSONArray(name).getString(0) + ":"
+                val guess = docTreeUri(oldRoot, oldRoot + "vfs")
+                assertThrows(SecurityException::class.java) { resolver.openFileDescriptor(guess, "r")?.close() }
+            }
+            assertEquals("ordinary", resolver.openInputStream(docUriFromRoot(ordinary.name))!!.bufferedReader().use { it.readText() })
+        } finally {
+            if (wrapper in RcloneRpc.remoteNames) retryTimeout(10_000) { RcloneRpc.deleteRemote(wrapper) }
+            if (alias in RcloneRpc.remoteNames) retryTimeout(10_000) { RcloneRpc.deleteRemote(alias) }
+        }
+    }
+
+    @Test
+    fun pinnedCoverCanBeReadWithoutItsRemoteDirectoryButStillHonorsAppLock() {
+        val store = OfflineCovers.get(appContext)
+        assumeTrue(store.root == null)
+        val library = docFromRoot("books")
+        val album = docFromRoot("books", "album")
+        val cover = docFromRoot("books", "album", ".thumb")
+        val resolver = appContext.contentResolver
+        val bytes = "private cover".toByteArray()
+        store.select(library)
+        try {
+            store.put(store.beginScan(library)!!,
+                CoverStat(album, "album", 0, OsConstants.S_IFDIR.toLong(), 1000),
+                CoverStat(cover, ".thumb", bytes.size.toLong(), OsConstants.S_IFREG.toLong(), 2000),
+                bytes)
+            // Neither the album nor its cover exists on the local-alias backend.
+            val uri = docTreeUri(library, cover)
+            assertEquals(MIME_DIR, resolver.getType(docTreeUri(library, album)))
+            val columns = arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_SIZE, DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+            resolver.query(uri, columns, null, null, null)!!.use { row ->
+                assertTrue(row.moveToFirst())
+                assertEquals(".thumb", row.getString(0))
+                assertEquals(bytes.size.toLong(), row.getLong(1))
+                assertEquals(2000, row.getLong(2))
+            }
+            assertArrayEquals(bytes, resolver.openInputStream(uri)!!.use { it.readBytes() })
+            RcloneRpc.setRemoteConfig(remote, RcloneRpc.RemoteConfig(softBlocked = true))
+            withValue(prefs::requireAuth, true) {
+                val wasLocked = AppLock.isLocked
+                try {
+                    AppLock.onLock()
+                    val denied = assertThrows(IllegalStateException::class.java) {
+                        resolver.openFileDescriptor(uri, "r")?.close()
+                    }
+                    assertTrue(denied.message.orEmpty().contains("locked"))
+                } finally {
+                    if (!wasLocked) AppLock.onAuthSuccess()
+                }
+            }
+        } finally {
+            store.select(null)
+        }
+    }
+
+    @Test
+    fun changesToCoversAndAlbumNamesInvalidateOnlyTheAffectedSnapshots() {
+        val store = OfflineCovers.get(appContext)
+        assumeTrue(store.root == null)
+        val library = docFromRoot("books")
+        val album = docFromRoot("books", "album")
+        val cover = docFromRoot("books", "album", ".thumb")
+        val resolver = appContext.contentResolver
+        val uri = docTreeUri(library, cover)
+        val bytes = "pinned".toByteArray()
+        val folder = File(rootDir, "books/album")
+        assertTrue(folder.mkdirs())
+        File(folder, ".thumb").writeText("old")
+        store.select(library)
+        fun pin() {
+            store.put(store.beginScan(library)!!,
+                CoverStat(album, "album", 0, OsConstants.S_IFDIR.toLong(), 1000),
+                CoverStat(cover, ".thumb", bytes.size.toLong(), OsConstants.S_IFREG.toLong(), 2000),
+                bytes)
+        }
+        try {
+            pin()
+            assertNotNull(DocumentsContract.createDocument(resolver, docTreeUri(library, album), MIME_BINARY, ".ehviewer"))
+            assertArrayEquals(bytes, resolver.openInputStream(uri)!!.use { it.readBytes() })
+            resolver.openOutputStream(uri, "wt")!!.use { it.write("replacement".toByteArray()) }
+            retryTimeout(10_000) {
+                assertEquals("replacement", resolver.openInputStream(uri)!!.bufferedReader().use { it.readText() })
+            }
+            retryTimeout(10_000) {
+                pin()
+                assertNotNull(store.stat(cover))
+            }
+            assertNotNull(DocumentsContract.renameDocument(resolver, docTreeUri(library, album), "renamed"))
+            assertEquals(null, store.stat(cover))
+            assertThrows(FileNotFoundException::class.java) { resolver.openFileDescriptor(uri, "r")?.close() }
+        } finally {
+            store.select(null)
+        }
+    }
+
+    @Test
+    fun failedCoverInvalidationStillReturnsTheDriveMutationAndSuppressesStaleRows() {
+        val store = OfflineCovers.get(appContext)
+        assumeTrue(store.root == null)
+        val library = docFromRoot("books")
+        val album = docFromRoot("books", "album")
+        val cover = docFromRoot("books", "album", ".thumb")
+        val folder = File(rootDir, "books/album")
+        assertTrue(folder.mkdirs())
+        File(folder, ".thumb").writeText("online")
+        val resolver = appContext.contentResolver
+        val uri = docTreeUri(library, cover)
+        store.select(library)
+        try {
+            assertTrue(store.put(store.beginScan(library)!!,
+                CoverStat(album, "album", 0, OsConstants.S_IFDIR.toLong(), 1000),
+                CoverStat(cover, ".thumb", 3, OsConstants.S_IFREG.toLong(), 2000), "old".toByteArray()))
+            val index = File(appContext.noBackupFilesDir, "offline-covers/index.db")
+            SQLiteDatabase.openDatabase(index.path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
+                db.execSQL("CREATE TRIGGER fail_cover_delete BEFORE DELETE ON covers BEGIN " +
+                    "SELECT RAISE(ABORT, 'simulated index failure'); END")
+                try {
+                    val renamed = DocumentsContract.renameDocument(resolver, uri, "previous")!!
+                    assertEquals("online", resolver.openInputStream(renamed)!!.bufferedReader().use { it.readText() })
+                    assertNotNull(store.stat(cover)) // The stale row still exists in the broken index.
+                    assertThrows(FileNotFoundException::class.java) { resolver.openFileDescriptor(uri, "r")?.close() }
+                    resolver.openOutputStream(uri, "wt")!!.use { it.write("replacement".toByteArray()) }
+                    retryTimeout(10_000) {
+                        assertEquals("replacement", File(folder, ".thumb").readText())
+                        val columns = arrayOf(DocumentsContract.Document.COLUMN_SIZE)
+                        resolver.query(uri, columns, null, null, null)!!.use { row ->
+                            assertTrue(row.moveToFirst())
+                            assertEquals(11L, row.getLong(0))
+                        }
+                    }
+                } finally {
+                    db.execSQL("DROP TRIGGER fail_cover_delete")
+                }
+            }
+            retryTimeout(10_000) { assertTrue(CoverIndexAccess.repairIfNeeded(appContext, store, library)) }
+            assertEquals(null, store.stat(cover))
+        } finally {
+            retryTimeout(10_000) { CoverIndexAccess.repairIfNeeded(appContext, store, library) }
+            store.select(null)
+        }
     }
 
     @Test

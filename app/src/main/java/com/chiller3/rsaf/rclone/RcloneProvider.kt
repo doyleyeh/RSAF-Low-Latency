@@ -17,14 +17,16 @@ import android.database.MatrixCursor
 import android.graphics.Bitmap
 import android.graphics.Point
 import android.os.BadParcelableException
+import android.os.Binder
 import android.os.CancellationSignal
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.NetworkOnMainThreadException
 import android.os.ParcelFileDescriptor
 import android.os.Parcelable
-import android.os.SystemClock
+import android.os.Process
 import android.os.ProxyFileDescriptorCallback
+import android.os.SystemClock
 import android.os.storage.StorageManager
 import android.provider.DocumentsContract
 import android.provider.DocumentsProvider
@@ -44,12 +46,12 @@ import com.chiller3.rsaf.Notifications
 import com.chiller3.rsaf.Permissions
 import com.chiller3.rsaf.Preferences
 import com.chiller3.rsaf.R
-import com.chiller3.rsaf.binding.rcbridge.RbDirEntry
 import com.chiller3.rsaf.binding.rcbridge.RbError
 import com.chiller3.rsaf.binding.rcbridge.RbFile
 import com.chiller3.rsaf.binding.rcbridge.Rcbridge
 import com.chiller3.rsaf.extension.toException
 import com.chiller3.rsaf.extension.toSingleLineString
+import java.io.Closeable
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -130,7 +132,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             var rank = 0
 
             for ((remote, config) in remoteConfigs) {
-                if (config.hardBlockedOrDefault || !config.dynamicShortcutOrDefault) {
+                if (!RemoteDocuments.canShare(remote) || config.hardBlockedOrDefault || !config.dynamicShortcutOrDefault) {
                     continue
                 }
 
@@ -344,8 +346,8 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
          * If the MIME type cannot be determined from the filename, then it is set to
          * [MIME_TYPE_BINARY].
          */
-        private fun addRowByDirEntry(row: MatrixCursor.RowBuilder, entry: RbDirEntry,
-                                     allowThumbnails: Boolean) {
+        private fun addDocumentRow(row: MatrixCursor.RowBuilder, entry: CoverStat,
+                                   allowThumbnails: Boolean) {
             var flags = DOCUMENT_FLAGS
             var mimeType: String
 
@@ -364,7 +366,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
                 flags = flags or DocumentsContract.Document.FLAG_SUPPORTS_THUMBNAIL
             }
 
-            row.add(DocumentsContract.Document.COLUMN_DOCUMENT_ID, RemoteDocuments.toPublic(entry.doc))
+            row.add(DocumentsContract.Document.COLUMN_DOCUMENT_ID, entry.doc)
             row.add(DocumentsContract.Document.COLUMN_MIME_TYPE, mimeType)
             row.add(DocumentsContract.Document.COLUMN_DISPLAY_NAME, entry.name)
             row.add(DocumentsContract.Document.COLUMN_FLAGS, flags)
@@ -394,6 +396,12 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
 
     private lateinit var prefs: Preferences
     private lateinit var notifications: Notifications
+
+    // DocumentsProvider checks the URI grant before these callbacks. Other granted clients
+    // keep their ordinary VFS view, including when the gallery cover has changed remotely.
+    private fun usesOfflineCovers(): Boolean =
+        Binder.getCallingUid() == Process.myUid() || callingPackage == "com.xjs.ehviewer"
+
     // The client can rename a temporary file before Android delivers its proxy release or
     // the background thread closes the native handle. Track each descriptor until native close.
     private val descriptorMonitor = Object()
@@ -604,7 +612,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             }
 
             for ((remote, config) in remoteConfigs) {
-                if (!RemoteDocuments.isAvailable(remote)) continue
+                if (!RemoteDocuments.isAvailable(remote) || !RemoteDocuments.canShare(remote)) continue
                 if (config.hardBlockedOrDefault) {
                     debugLog("Skipping blocked remote: $remote")
                     continue
@@ -661,12 +669,12 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
 
         return MatrixCursor(getDocumentProjection(projection), entries.size().toInt()).apply {
             val pages = if (config.allowsImagePrefetch &&
-                entries.size() <= 4096 && PerformanceController.options.prefetchWindow > 0) {
+                entries.size() <= 4096 && PerformanceController.options.prefetchWindow.signum() > 0) {
                 mutableListOf<ImagePage>()
             } else null
             for (i in 0 until entries.size()) {
                 val entry = entries.get(i)
-                addRowByDirEntry(newRow(), entry, config.thumbnailsOrDefault)
+                addDocumentRow(newRow(), entry.publicCoverStat(), config.thumbnailsOrDefault)
                 if (OsConstants.S_ISREG(entry.mode.toInt())) {
                     pages?.add(ImagePage(entry.name, entry.doc, entry.size))
                 }
@@ -689,12 +697,16 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         val (remote, config) = remoteConfigForDocument(documentId)
         enforceNotBlocked(remote, config)
 
-        val error = RbError()
-        val entry = Rcbridge.rbDocStat(documentId, error)
-            ?: throw error.toException("rbDocStat")
+        val cached = if (usesOfflineCovers()) {
+            CoverIndexAccess.withSelected(context!!) { it.stat(publicDocumentId) }
+        } else null
+        val entry = cached ?: run {
+            val error = RbError()
+            Rcbridge.rbDocStat(documentId, error)?.publicCoverStat() ?: throw error.toException("rbDocStat")
+        }
 
         return MatrixCursor(getDocumentProjection(projection), 1).apply {
-            addRowByDirEntry(newRow(), entry, config.thumbnailsOrDefault)
+            addDocumentRow(newRow(), entry, config.thumbnailsOrDefault)
         }
     }
 
@@ -791,6 +803,12 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         enforceNotBlocked(remote, config)
 
         val pfdMode = ParcelFileDescriptor.parseMode(mode)
+        if (pfdMode == ParcelFileDescriptor.MODE_READ_ONLY && publicDocumentId.endsWith("/.thumb") && usesOfflineCovers()) {
+            signal?.throwIfCanceled()
+            CoverIndexAccess.withSelected(context!!) { it.open(publicDocumentId) }?.let {
+                return@withParcelableException it
+            }
+        }
         val pfdModeHasFlags = { flags: Int ->
             (pfdMode and flags) == flags
         }
@@ -838,7 +856,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         val ioHandler = Handler(ioThread.looper)
 
         val storageManager = context!!.getSystemService(StorageManager::class.java)
-        val proxyFd = ProxyFd(ioThread, documentId, initialSize, isWrite)
+        val proxyFd = ProxyFd(ioThread, documentId, initialSize, isWrite, config.allowsImagePrefetch)
 
         try {
             return registerProxyBeforeOpen(
@@ -963,6 +981,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
                 }
             }
         }.also {
+            CoverIndexAccess.withSelected(context!!) { store -> store.invalidate(RemoteDocuments.toPublic(it)) }
             notifyChildrenChanged(parentDocumentId)
         }.let(RemoteDocuments::toPublic)
     }
@@ -999,6 +1018,10 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             val error = RbError()
             if (!Rcbridge.rbDocRename(documentId, target, error)) throw error.toException("rbDocRename")
         }.also {
+            CoverIndexAccess.withSelected(context!!) { store ->
+                store.invalidate(publicDocumentId)
+                store.invalidate(RemoteDocuments.toPublic(it))
+            }
             notifyChildrenChanged(parent)
             // DocumentsProvider calls revokeDocumentPermission() already.
         }.let(RemoteDocuments::toPublic)
@@ -1024,6 +1047,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             throw error.toException("rbDocRemove")
         }
 
+        CoverIndexAccess.withSelected(context!!) { it.invalidate(publicDocumentId) }
         val (parent, _) = splitPath(documentId)
         notifyChildrenChanged(parent)
 
@@ -1093,6 +1117,10 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
                 Rcbridge.rbDocCopyOrMove(sourceDocumentId, target, copy, mutationError)
             }
         }.also {
+            CoverIndexAccess.withSelected(context!!) { store ->
+                if (!copy) store.invalidate(RemoteDocuments.toPublic(sourceDocumentId))
+                store.invalidate(RemoteDocuments.toPublic(it))
+            }
             notifyChildrenChanged(sourceParentDocumentId)
             notifyChildrenChanged(targetParentDocumentId)
         }
@@ -1143,9 +1171,11 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         private val documentId: String,
         private val initialSize: Long,
         val isWrite: Boolean,
+        private val allowsImagePrefetch: Boolean,
     ) : ProxyFileDescriptorCallback() {
         private val callerUid = android.os.Binder.getCallingUid()
         private var observedRead = false
+        private var coverWrite: Closeable? = null
         @Volatile private var opened: RbFile? = null
         val components by lazy { splitComponents(documentId) }
         var released = false
@@ -1155,8 +1185,16 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         @Synchronized fun open(flags: Int) {
             if (released) throw ErrnoException("proxy", OsConstants.EBADF)
             val error = RbError()
-            opened = Rcbridge.rbDocOpen(documentId, flags.toLong(), FILE_PERMS.toLong(), error)
-                ?: throw error.toException("rbDocOpen")
+            if (isWrite && documentId.endsWith("/.thumb")) {
+                coverWrite = CoverIndexAccess.beginWrite(context!!, RemoteDocuments.toPublic(documentId))
+            }
+            try {
+                opened = Rcbridge.rbDocOpen(documentId, flags.toLong(), FILE_PERMS.toLong(), error)
+                    ?: throw error.toException("rbDocOpen")
+            } catch (e: Throwable) {
+                coverWrite?.close()
+                throw e
+            }
             synchronized(descriptorMonitor) { openDescriptors.add(this) }
             val context = context!!
             try {
@@ -1190,7 +1228,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             }
 
             val error = RbError()
-            ImagePrefetch.beginRead(callerUid, documentId)
+            val read = ImagePrefetch.beginRead(callerUid, documentId, !observedRead, allowsImagePrefetch && !isWrite)
             var first = false
             try {
                 val n = handle.readAt(data, size.toLong(), offset, error)
@@ -1199,7 +1237,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
                 if (n > 0) observedRead = true
                 return n.toInt()
             } finally {
-                ImagePrefetch.endRead(callerUid, documentId, first)
+                ImagePrefetch.endRead(context!!.applicationContext, read, first, initialSize)
             }
         }
 
@@ -1280,6 +1318,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
                     openDescriptors.remove(this)
                     descriptorMonitor.notifyAll()
                 }
+                coverWrite?.close()
             }
             if (!closed) {
                 val exception = error.toException("RbFile.close")

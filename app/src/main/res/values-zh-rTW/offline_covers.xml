@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<resources>
+    <string name="offline_covers_title">EhViewer 離線封面</string>
+    <string name="offline_covers_hint">選擇 Drive 上存放已下載漫畫的資料夾。RSAF 會把各本已有的 .thumb 封面保存在手機私有空間供 EhViewer 讀取，並每天在非計量網路上檢查更新。</string>
+    <string name="offline_covers_select">選擇下載資料夾</string>
+    <string name="offline_covers_saved">%1$s · 手機已保存 %2$d 張封面</string>
+    <string name="offline_covers_progress">正在檢查圖庫 · %1$d / %2$d</string>
+    <string name="offline_covers_pending">等待更新</string>
+    <string name="offline_covers_errors">有 %1$d 個項目無法更新。確認 Drive 可連線且手機空間充足後，可再次更新。</string>
+    <string name="offline_covers_refresh">立即更新封面</string>
+    <string name="offline_covers_remove">移除已保存的封面</string>
+    <string name="offline_covers_remove_hint">停止更新這個資料夾，並移除手機上的離線封面副本。圖庫會保留在 Drive。</string>
+    <string name="offline_covers_wrong_folder">請選擇 RSAF 的 Google Drive 連線裡，存放 EhViewer 已下載漫畫的資料夾。</string>
+    <string name="offline_covers_unavailable">無法存取已保存的封面。</string>
+</resources>

@@ -2,12 +2,12 @@
 package com.chiller3.rsaf
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import com.chiller3.rsaf.rclone.ImagePage
-import com.chiller3.rsaf.rclone.ImageSequence
 import com.chiller3.rsaf.rclone.PerformanceField
 import com.chiller3.rsaf.rclone.PerformanceOptions
 import com.chiller3.rsaf.rclone.PerformanceProfile
 import com.chiller3.rsaf.rclone.RcloneRpc
+import java.math.BigInteger
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -33,23 +33,31 @@ class PerformanceOptionsTest {
     @Test fun prefetchRemainsDisabledUntilExplicitlyEnabled() {
         for (profile in PerformanceProfile.entries) {
             val defaults = PerformanceOptions(profile)
-            assertEquals(0, defaults.prefetchWindow)
+            assertEquals(BigInteger.ZERO, defaults.prefetchWindow)
             val legacy = defaults.toJson().also { it.remove("prefetchEnabled") }
-            assertEquals(0, PerformanceOptions.fromJson(legacy).prefetchWindow)
+            assertEquals(BigInteger.ZERO, PerformanceOptions.fromJson(legacy).prefetchWindow)
             val enabled = defaults.copy(prefetchEnabled = true)
-            assertEquals(profile.defaults().last(), PerformanceOptions.fromJson(enabled.toJson()).prefetchWindow)
+            assertEquals(profile.defaultPrefetchPages.toBigInteger(), PerformanceOptions.fromJson(enabled.toJson()).prefetchWindow)
         }
     }
 
-    @Test fun predictorRequiresThreeNumberedPagesAndStopsAtGap() {
-        val names = listOf("001.jpg", "002.jpg", "003.jpg", "004.jpg", "006.jpg", "cover.jpg")
-        val pages = names.associateWith { ImagePage(it, "drive:album/$it", 100) }
-        val sequence = ImageSequence()
-        assertTrue(sequence.next("001.jpg", pages, 5).isEmpty())
-        assertTrue(sequence.next("002.jpg", pages, 5).isEmpty())
-        assertEquals(listOf("004.jpg"), sequence.next("003.jpg", pages, 5).map { it.name })
-        assertTrue(sequence.next("cover.jpg", pages, 5).isEmpty())
-        assertTrue(sequence.next("003.jpg", pages, 5).isEmpty())
+    @Test fun customWindowPersistsExactlyAndLegacyNumbersStillLoad() {
+        val legacy = PerformanceOptions(prefetchEnabled = true).toJson().put("prefetchWindow", 5)
+        assertEquals(5.toBigInteger(), PerformanceOptions.fromJson(legacy).prefetchWindow)
+        for (pages in listOf("0", "17", "200", "123456789012345678901234567890")) {
+            val enabled = PerformanceOptions(prefetchEnabled = true, prefetchPages = pages.toBigInteger())
+            assertEquals(enabled, PerformanceOptions.fromJson(JSONObject(enabled.toJson().toString())))
+            assertEquals(enabled.prefetchWindow.signum(), enabled.toEngineJson().getInt("prefetchWindow"))
+            val disabled = enabled.copy(prefetchEnabled = false)
+            assertEquals(BigInteger.ZERO, disabled.prefetchWindow)
+            assertEquals(enabled.prefetchPages, PerformanceOptions.fromJson(disabled.toJson()).prefetchPages)
+            assertEquals(0, disabled.toEngineJson().getInt("prefetchWindow"))
+        }
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun rejectNegativePrefetchPages() {
+        PerformanceOptions.fromJson(PerformanceOptions().toJson().put("prefetchWindow", "-1"))
     }
 
     @Test fun stockWritesRequireAnExplicitDrivePrefetchOptInAndFullReadCache() {
@@ -72,16 +80,4 @@ class PerformanceOptionsTest {
         }
     }
 
-    @Test fun randomOrUnlistedReadsNeverWarmOtherPages() {
-        val names = listOf("1.png", "2.png", "3.png", "4.png", "5.png", "6.png")
-        val pages = names.associateWith { ImagePage(it, "drive:gallery/$it", 200) }
-        val sequence = ImageSequence()
-        for (name in listOf("4.png", "1.png", "5.png", "2.png")) {
-            assertTrue(sequence.next(name, pages, 5).isEmpty())
-        }
-        sequence.next("0.png", pages, 5)
-        sequence.next("1.png", pages, 5)
-        sequence.next("2.png", pages, 5)
-        assertTrue(sequence.next("3.png", pages, 0).isEmpty())
-    }
 }

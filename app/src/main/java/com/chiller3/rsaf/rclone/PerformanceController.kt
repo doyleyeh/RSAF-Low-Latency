@@ -32,7 +32,7 @@ object PerformanceController {
     val mayPrefetch: Boolean
         get() = online && !metered && !options.paused &&
                 SystemClock.elapsedRealtime() - changedAt >= 5_000 &&
-                options.prefetchWindow > 0
+                options.prefetchWindow.signum() > 0
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
@@ -76,7 +76,7 @@ object PerformanceController {
 
     private fun configure(value: PerformanceOptions) {
         val error = RbError()
-        val engine = value.toJson().put(PerformanceField.PREFETCH.key, value.prefetchWindow)
+        val engine = value.toEngineJson()
         if (!Rcbridge.rbPerformanceConfigure(engine.toString(), error)) {
             throw error.toException("rbPerformanceConfigure")
         }
@@ -99,6 +99,7 @@ object PerformanceController {
             configure(previous)
             throw error
         }
+        if (previous.prefetchWindow != next.prefetchWindow) ImagePrefetch.reset()
     }
 
     @Synchronized fun action(name: String) {

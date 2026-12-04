@@ -21,7 +21,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
 
 data class Remote(
     val name: String,
@@ -52,8 +51,6 @@ data class SettingsActivityActions(
 class SettingsViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
         private val TAG = SettingsViewModel::class.java.simpleName
-
-        private const val INTERNAL_CACHE_REMOTE_NAME = "rclone_internal_cache"
     }
 
     private val _remotes = MutableStateFlow<List<Remote>>(emptyList())
@@ -244,30 +241,6 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 Log.e(TAG, "Failed to dump logs to $uri", e)
                 _alerts.update { it + SettingsAlert.LogcatFailed(uri, e.toSingleLineString()) }
             }
-        }
-    }
-
-    fun addInternalCacheRemote() {
-        viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                val cacheDir = File(getApplication<Application>().filesDir, "rclone").path
-
-                val iq = RcloneRpc.InteractiveConfiguration(INTERNAL_CACHE_REMOTE_NAME)
-                while (true) {
-                    val (_, option) = iq.question ?: break
-
-                    when (option.name) {
-                        "type" -> iq.submit("alias")
-                        "remote" -> iq.submit(cacheDir)
-                        "config_fs_advanced" -> iq.submit("false")
-                        else -> throw IllegalStateException("Unexpected question: ${option.name}")
-                    }
-                }
-            }
-
-            refreshRemotesInternal()
-            _alerts.update { it + SettingsAlert.RemoteAddSucceeded(INTERNAL_CACHE_REMOTE_NAME) }
-            _activityActions.update { it.copy(refreshRoots = true) }
         }
     }
 

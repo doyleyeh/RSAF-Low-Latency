@@ -164,6 +164,8 @@
     <string name="performance_title">效能與快取</string>
     <string name="performance_remote_enable">使用 Drive 效能設定檔</string>
     <string name="performance_prefetch_opt_in">啟用圖片預取</string>
+    <string name="performance_prefetch_pages">圖片預取張數（0 表示關閉）</string>
+    <string name="performance_prefetch_nonnegative">請輸入大於或等於 0 的整數張數。</string>
     <string name="performance_prefetch_with_stock_writes">使用原版寫入時預取圖片</string>
     <string name="performance_prefetch_with_stock_writes_summary">使用原版 Drive 上傳方式，並快取接下來的編號圖片。請同時在「效能與快取」開啟「啟用圖片預取」，並將預取張數設為大於零。</string>
     <string name="performance_prefetch_requires_full_cache">若要預取圖片，請在「自訂 VFS 選項」將 vfs_cache_mode 設為 full，或移除這項自訂設定。</string>
