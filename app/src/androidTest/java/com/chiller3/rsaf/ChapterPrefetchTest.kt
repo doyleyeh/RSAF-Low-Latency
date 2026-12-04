@@ -2,6 +2,7 @@
 package com.chiller3.rsaf
 
 import android.os.ParcelFileDescriptor
+import android.system.OsConstants
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.chiller3.rsaf.rclone.ChapterFile
 import com.chiller3.rsaf.rclone.OpenChapters
@@ -20,6 +21,91 @@ class ChapterPrefetchTest {
     private var now = 0L
     private val files = OpenChapters { now }
     private fun open(path: String) = files.open(ChapterFile(100, "bound:$path", "drive:$path", 100))
+
+    @Test fun interruptedRangeResumesAtTheLastConfirmedOffsetWithoutAnotherForegroundRead() {
+        val chapter = open("one.cbz")
+        files.read(chapter)
+        now += 5_000
+        assertSame(chapter, files.start())
+        files.advance(chapter, 25)
+        // rcbridge reports (-1, EIO) when a Drive range response is interrupted mid-body.
+        files.advance(chapter, -1, OsConstants.EIO)
+        files.finish()
+
+        assertEquals(1_000L, files.startDelayMillis)
+        now += 999
+        assertNull(files.start())
+        now++
+        assertSame(chapter, files.start())
+        assertEquals(25L, chapter.offset)
+        files.advance(chapter, 100)
+        files.finish()
+        files.read(chapter)
+        assertNull(files.next)
+    }
+
+    @Test fun consecutiveRangeFailuresBackOffAndRequireANewReadAfterExhaustion() {
+        val chapter = open("one.cbz")
+        files.read(chapter)
+        now += 5_000
+        files.advance(chapter, 25)
+        for (delay in listOf(1_000L, 2_000L, 4_000L)) {
+            assertSame(chapter, files.start())
+            files.advance(chapter, -1, OsConstants.EAGAIN)
+            files.finish()
+            files.read(chapter)
+            assertEquals(delay, files.startDelayMillis)
+            assertNull(files.start())
+            now += delay
+        }
+        assertSame(chapter, files.start())
+        files.advance(chapter, -1, OsConstants.ETIMEDOUT)
+        files.finish()
+        files.read(chapter)
+        assertNull(files.next)
+        now += 30_000
+        assertNull(files.next)
+        files.read(chapter)
+        assertSame(chapter, files.start())
+        assertEquals(25L, chapter.offset)
+        files.advance(chapter, 60)
+        files.advance(chapter, -1, OsConstants.EIO)
+        files.finish()
+        assertEquals(1_000L, files.startDelayMillis)
+    }
+
+    @Test fun accessStorageAndUnsafeArchiveFailuresStayStoppedForTheLifetimeOfTheOpen() {
+        for (errno in listOf(OsConstants.EACCES, OsConstants.EPERM, OsConstants.ENOSPC,
+                OsConstants.EBUSY, OsConstants.ENOENT, OsConstants.EINVAL)) {
+            val chapter = open("one.cbz")
+            files.read(chapter)
+            now += 5_000
+            assertSame(chapter, files.start())
+            files.advance(chapter, -1, errno)
+            files.finish()
+            now += 60_000
+            files.read(chapter)
+            assertNull("unexpected retry for errno=$errno", files.next)
+            files.close(chapter)
+        }
+    }
+
+    @Test fun coolingDownDoesNotBlockOtherEligibleChaptersAndCloseCancelsTheRetry() {
+        val earlier = open("one.cbz")
+        val current = open("two.cbz")
+        files.read(earlier)
+        files.read(current)
+        now += 5_000
+        assertSame(current, files.start())
+        files.advance(current, -1, OsConstants.EAGAIN)
+        files.finish()
+        assertSame(earlier, files.start())
+        files.advance(earlier, 100)
+        files.finish()
+        files.close(current)
+        now += 1_000
+        assertNull(files.start())
+    }
 
     @Test fun firstArchiveReadLeavesTheForegroundReaderTimeToDisplayItsPage() {
         val chapter = open("one.cbz")

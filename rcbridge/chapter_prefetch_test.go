@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 
 	_ "github.com/rclone/rclone/backend/local"
@@ -22,15 +23,17 @@ import (
 
 type chapterRangeFS struct {
 	fs.Fs
-	mu     sync.Mutex
-	ranges []fs.RangeOption
+	mu       sync.Mutex
+	ranges   []fs.RangeOption
+	whenOpen func()
+	idPrefix string
 }
 
 func (f *chapterRangeFS) List(ctx context.Context, dir string) (fs.DirEntries, error) {
 	entries, err := f.Fs.List(ctx, dir)
 	for i, entry := range entries {
 		if o, ok := entry.(fs.Object); ok {
-			entries[i] = &chapterRangeObject{o, f}
+			entries[i] = &chapterRangeObject{o, f, f.idPrefix + o.Remote()}
 		}
 	}
 	return entries, err
@@ -41,13 +44,16 @@ func (f *chapterRangeFS) NewObject(ctx context.Context, remote string) (fs.Objec
 	if err != nil {
 		return nil, err
 	}
-	return &chapterRangeObject{o, f}, nil
+	return &chapterRangeObject{o, f, f.idPrefix + o.Remote()}, nil
 }
 
 type chapterRangeObject struct {
 	fs.Object
 	trace *chapterRangeFS
+	id    string
 }
+
+func (o *chapterRangeObject) ID() string { return o.id }
 
 func (o *chapterRangeObject) Open(ctx context.Context, opts ...fs.OpenOption) (io.ReadCloser, error) {
 	r := fs.RangeOption{End: -1}
@@ -58,7 +64,12 @@ func (o *chapterRangeObject) Open(ctx context.Context, opts ...fs.OpenOption) (i
 	}
 	o.trace.mu.Lock()
 	o.trace.ranges = append(o.trace.ranges, r)
+	hook := o.trace.whenOpen
+	o.trace.whenOpen = nil
 	o.trace.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	return o.Object.Open(ctx, opts...)
 }
 
@@ -117,7 +128,14 @@ func TestSpeculativeChapterFillsCleanHolesWithinStorageLimits(t *testing.T) {
 		require.NoError(t, err)
 	}
 	beforeHits, beforeReads := vfscache.ForegroundReadTotals()
-	cursor, err := h.PrefetchMissingChunk(0, size, limit, 0, nil)
+	_, err = h.PrefetchMissingChunk(0, size, limit, 0, func() int64 { return 1 })
+	require.Error(t, err, "storage held by another remote counts against the global limit")
+	scans := 0
+	otherCacheBytes := func() int64 {
+		scans++
+		return 0
+	}
+	cursor, err := h.PrefetchMissingChunk(0, size, limit, 0, otherCacheBytes)
 	require.NoError(t, err)
 	require.Equal(t, int64(96), cursor, "skip the head and request only the first hole")
 	trace.mu.Lock()
@@ -126,12 +144,13 @@ func TestSpeculativeChapterFillsCleanHolesWithinStorageLimits(t *testing.T) {
 	require.Equal(t, []fs.RangeOption{{Start: 0, End: otherBytes - 1}, {Start: 64, End: 95}}, firstGets,
 		"even with 64 MiB foreground ReadAhead the backend receives exactly one closed range per step")
 	for cursor < size {
-		next, err := h.PrefetchMissingChunk(cursor, size, limit, 0, nil)
+		next, err := h.PrefetchMissingChunk(cursor, size, limit, 0, otherCacheBytes)
 		require.NoError(t, err)
 		require.Greater(t, next, cursor)
 		cursor = next
 	}
 	require.Equal(t, size, item.CachedRanges(0, size).Size())
+	require.Equal(t, 1, scans, "self-prefetch should not rescan the cache inventory for every chunk")
 	require.False(t, item.IsDirty())
 	hits, reads := vfscache.ForegroundReadTotals()
 	require.Equal(t, beforeHits, hits)
@@ -145,10 +164,60 @@ func TestSpeculativeChapterFillsCleanHolesWithinStorageLimits(t *testing.T) {
 	require.Equal(t, payload, got)
 
 	w := open(os.O_RDWR)
-	t.Cleanup(func() { require.NoError(t, w.Close()) })
 	_, err = h.PrefetchMissingChunk(0, size, size, 0, nil)
 	require.Error(t, err, "an active writer owns this chapter")
 	w.SetSpeculative()
 	_, err = w.PrefetchMissingChunk(0, size, size, 0, nil)
 	require.Error(t, err, "writable handles must never run prefetch")
+	require.NoError(t, w.Close())
+
+	otherItem := v.DataCache().Item("other.cbz")
+	// A directory listing can refresh a Drive object without changing its ID.
+	// Have a second frontend reader use that fresh wrapper during a range GET.
+	v.Opt.DirCacheTime = 0
+	refreshOther := func() {
+		r, err := v.OpenFile("other.cbz", os.O_RDONLY, 0)
+		require.NoError(t, err)
+		_, err = r.Seek(0, io.SeekEnd)
+		require.NoError(t, err)
+		require.NoError(t, r.Close())
+	}
+	trace.whenOpen = refreshOther
+	rejected, err := otherHandle.PrefetchMissingChunk(otherBytes, size, 2*size, 0, nil)
+	require.ErrorIs(t, err, syscall.EAGAIN, "retry a refreshed wrapper for the same clean Drive object")
+	require.Equal(t, int64(-1), rejected)
+	require.Zero(t, otherItem.CachedRanges(otherBytes, size-otherBytes).Size())
+
+	marker := []byte("foreground data")
+	trace.whenOpen = func() {
+		_, _, err := otherItem.WriteAtNoOverwrite(marker, otherBytes+5)
+		require.NoError(t, err)
+	}
+	next, err := otherHandle.PrefetchMissingChunk(otherBytes, size, 2*size, 0, nil)
+	require.NoError(t, err)
+	cacheFile, err := os.Open(filepath.Join(v.DataCache().DataRoot(), "other.cbz"))
+	require.NoError(t, err)
+	got = make([]byte, len(marker))
+	_, err = cacheFile.ReadAt(got, otherBytes+5)
+	require.NoError(t, err)
+	require.NoError(t, cacheFile.Close())
+	require.Equal(t, marker, got, "preserve foreground bytes cached while the GET was in flight")
+
+	trace.idPrefix = "replacement-"
+	trace.whenOpen = refreshOther
+	_, err = otherHandle.PrefetchMissingChunk(next, size, 2*size, 0, nil)
+	require.ErrorIs(t, err, syscall.EBUSY, "a different Drive ID must stop even when the fingerprint matches")
+	require.Zero(t, otherItem.CachedRanges(next, size-next).Size())
+
+	trace.whenOpen = func() {
+		writer, err := v.OpenFile("other.cbz", os.O_RDWR, 0)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, writer.Close()) })
+		_, err = writer.WriteAt(marker, 0)
+		require.NoError(t, err)
+	}
+	_, err = otherHandle.PrefetchMissingChunk(next, size, 2*size, 0, nil)
+	require.ErrorIs(t, err, syscall.EBUSY, "reject the result if a foreground writer modified the archive in flight")
+	require.Zero(t, otherItem.CachedRanges(next, size-next).Size())
+
 }

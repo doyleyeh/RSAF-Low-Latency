@@ -41,7 +41,7 @@ diff --git a/vfs/vfscache/chapter_prefetch.go b/vfs/vfscache/chapter_prefetch.go
 new file mode 100644
 --- /dev/null
 +++ b/vfs/vfscache/chapter_prefetch.go
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,124 @@
 +package vfscache
 +
 +import (
@@ -146,7 +146,18 @@ new file mode 100644
 +
 +	item.mu.Lock()
 +	defer item.mu.Unlock()
-+	if item.o != obj || item.fd != fd || item.name != name || item.info.Fingerprint != fingerprint || !item.cleanChapter(size, activeWriters) {
++	if item.fd != fd || item.name != name || item.info.Fingerprint != fingerprint || !item.cleanChapter(size, activeWriters) {
++		return -1, syscall.EBUSY
++	}
++	if item.o != obj {
++		// A directory refresh followed by another reader's open can install a
++		// fresh wrapper for the same Drive file. Discard this response and let
++		// the caller retry the same gap against that wrapper after all checks.
++		old, oldOK := obj.(fs.IDer)
++		current, currentOK := item.o.(fs.IDer)
++		if oldOK && currentOK && fingerprint != "" && old.ID() != "" && old.ID() == current.ID() {
++			return -1, syscall.EAGAIN
++		}
 +		return -1, syscall.EBUSY
 +	}
 +	// Foreground may have filled any part of this hole while the GET ran.
