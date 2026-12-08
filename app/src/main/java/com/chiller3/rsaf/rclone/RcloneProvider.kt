@@ -51,12 +51,15 @@ import com.chiller3.rsaf.binding.rcbridge.RbFile
 import com.chiller3.rsaf.binding.rcbridge.Rcbridge
 import com.chiller3.rsaf.extension.toException
 import com.chiller3.rsaf.extension.toSingleLineString
-import java.io.Closeable
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.read
 
 class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreferenceChangeListener {
     companion object {
@@ -65,6 +68,8 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         const val MIME_TYPE_BINARY = "application/octet-stream"
 
         const val ANDROID_SEMANTICS_ATTEMPTS = 32
+        private const val THUMBNAIL_JPEG_QUALITY = 82
+        private const val THUMBNAIL_MIME_TYPE = "image/jpeg"
 
         private val DEFAULT_ROOT_PROJECTION: Array<String> = arrayOf(
             DocumentsContract.Root.COLUMN_ROOT_ID,
@@ -227,7 +232,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
                     components.add(name)
                 }
 
-                if (parent.isEmpty() || parent.endsWith(':')) {
+                if (parent.isEmpty() || parent.indexOf(':') == parent.lastIndex) {
                     // Root of the remote.
                     components.add(parent)
                     break
@@ -340,6 +345,12 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             return OsConstants.S_ISDIR(stat.mode.toInt())
         }
 
+        private fun mimeTypeForFileName(name: String): String {
+            val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            val mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+            return if (mimeType.isNullOrEmpty()) MIME_TYPE_BINARY else mimeType
+        }
+
         /**
          * Add a cursor row corresponding to a document directory entry.
          *
@@ -349,17 +360,13 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         private fun addDocumentRow(row: MatrixCursor.RowBuilder, entry: CoverStat,
                                    allowThumbnails: Boolean) {
             var flags = DOCUMENT_FLAGS
-            var mimeType: String
+            val mimeType: String
 
             if (OsConstants.S_ISDIR(entry.mode.toInt())) {
                 flags = flags or DocumentsContract.Document.FLAG_DIR_SUPPORTS_CREATE
                 mimeType = DocumentsContract.Document.MIME_TYPE_DIR
             } else {
-                val ext = entry.name.substringAfterLast('.', "")
-                mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: ""
-                if (mimeType.isEmpty()) {
-                    mimeType = MIME_TYPE_BINARY
-                }
+                mimeType = mimeTypeForFileName(entry.name)
             }
 
             if (allowThumbnails) {
@@ -406,8 +413,15 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
     // the background thread closes the native handle. Track each descriptor until native close.
     private val descriptorMonitor = Object()
     private val openDescriptors = mutableSetOf<ProxyFd>()
-    private val thumbnailTaskPool =
-        Executors.newFixedThreadPool(Runtime.getRuntime().availableProcessors())
+    private val thumbnailPipeline = ThumbnailPipeline(concurrency = 2)
+    private val thumbnailPipes = Executors.newCachedThreadPool { task ->
+        Thread({
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            task.run()
+        }, "ThumbnailPipe")
+    }
+    private val coverSaves = Executors.newSingleThreadExecutor()
+    private val coverReadGate = CoverReadGate()
 
     private val trustStoreListener = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -522,13 +536,16 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
     }
 
     override fun shutdown() {
+        coverSaves.shutdown()
+        coverSaves.awaitTermination(Long.MAX_VALUE, TimeUnit.DAYS)
         PerformanceController.shutdown()
         context!!.unregisterReceiver(trustStoreListener)
 
         prefs.unregisterListener(this)
 
-        thumbnailTaskPool.shutdown()
-        thumbnailTaskPool.awaitTermination(Long.MAX_VALUE, TimeUnit.DAYS)
+        thumbnailPipeline.shutdown()
+        thumbnailPipes.shutdown()
+        thumbnailPipes.awaitTermination(5, TimeUnit.SECONDS)
     }
 
     override fun onSharedPreferenceChanged(sharedPreferences: SharedPreferences?, key: String?) {
@@ -800,6 +817,18 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         publicDocumentId: String,
         mode: String,
         signal: CancellationSignal?,
+    ): ParcelFileDescriptor = openDocumentInternal(
+        publicDocumentId = publicDocumentId,
+        mode = mode,
+        signal = signal,
+        trackForegroundReads = true,
+    )
+
+    private fun openDocumentInternal(
+        publicDocumentId: String,
+        mode: String,
+        signal: CancellationSignal?,
+        trackForegroundReads: Boolean,
     ): ParcelFileDescriptor = withParcelableException(mutatingDocument = publicDocumentId.takeIf {
         mode != "r" && it.endsWith(".cbz", ignoreCase = true)
     }) {
@@ -849,7 +878,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             else throw error.toException("rbDocStat")
         }
 
-        val chapterFile = if (config.allowsImagePrefetch && isMihonChapter(callingPackage, pfdMode, documentId, initialSize)) {
+        val chapterFile = if (trackForegroundReads && config.allowsImagePrefetch && isMihonChapter(callingPackage, pfdMode, documentId, initialSize)) {
             ChapterFile(Binder.getCallingUid(), publicDocumentId, documentId, initialSize)
         } else null
 
@@ -866,7 +895,18 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         val ioHandler = Handler(ioThread.looper)
 
         val storageManager = context!!.getSystemService(StorageManager::class.java)
-        val proxyFd = ProxyFd(ioThread, documentId, initialSize, isWrite, config.allowsImagePrefetch, chapterFile)
+        val saveCover = isWrite && publicDocumentId.endsWith("/.thumb") && usesOfflineCovers()
+        val proxyFd = ProxyFd(
+            ioThread = ioThread,
+            publicDocumentId = publicDocumentId,
+            documentId = documentId,
+            initialSize = initialSize,
+            isWrite = isWrite,
+            allowsImagePrefetch = config.allowsImagePrefetch,
+            chapterFile = chapterFile,
+            saveCover = saveCover,
+            trackForegroundReads = trackForegroundReads,
+        )
 
         try {
             return registerProxyBeforeOpen(
@@ -876,6 +916,14 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         } catch (e: Exception) {
             ioThread.quitSafely()
             throw e
+        }
+    }
+
+    private fun invalidateThumbnailCache(publicDocumentId: String) {
+        try {
+            ThumbnailCache.existing(context!!)?.invalidate(publicDocumentId)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to invalidate thumbnail cache for $publicDocumentId", e)
         }
     }
 
@@ -900,38 +948,71 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             return null
         }
 
-        val projection = arrayOf(DocumentsContract.Document.COLUMN_MIME_TYPE)
-        val mimeType = queryDocument(publicDocumentId, projection).use { cursor ->
-            if (!cursor.moveToFirst()) {
-                // Should never happen.
-                return null
-            }
+        val error = RbError()
+        val entry = Rcbridge.rbDocStat(documentId, error)
+            ?: throw error.toException("rbDocStat")
 
-            val index = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
-            cursor.getString(index)
+        if (OsConstants.S_ISDIR(entry.mode.toInt())) {
+            Log.d(TAG, "Thumbnail not supported for directory: $documentId")
+            return null
         }
 
+        val mimeType = mimeTypeForFileName(entry.name)
         if (!Thumbnailer.isSupported(mimeType)) {
             Log.d(TAG, "Thumbnail not supported for: $mimeType")
             return null
         }
 
-        val mediaInput = openDocument(publicDocumentId, "r", signal)
-
+        val bucket = ThumbnailCache.bucketFor(sizeHint.x, sizeHint.y)
         try {
-            val pipe = ParcelFileDescriptor.createReliablePipe()
-
-            // The task owns both file descriptors.
-            val task = ThumbnailTask(documentId, mediaInput, pipe[1], mimeType, sizeHint, signal)
-
-            thumbnailTaskPool.submit(task)
-
-            return AssetFileDescriptor(pipe[0], 0, AssetFileDescriptor.UNKNOWN_LENGTH)
+            val cache = ThumbnailCache.get(context!!)
+            val cached = cache.open(publicDocumentId, entry.size, entry.modTime, bucket)
+                ?: if (bucket == ThumbnailCache.BUCKET_SMALL) {
+                    cache.open(publicDocumentId, entry.size, entry.modTime, ThumbnailCache.BUCKET_LARGE)
+                } else {
+                    null
+                }
+            if (cached != null) {
+                return AssetFileDescriptor(cached, 0, AssetFileDescriptor.UNKNOWN_LENGTH)
+            }
         } catch (e: Exception) {
+            Log.w(TAG, "Failed to read thumbnail cache", e)
+        }
+
+        val pipe = try {
+            ParcelFileDescriptor.createReliablePipe()
+        } catch (e: IOException) {
             Log.w(TAG, "Failed to create thumbnail pipe", e)
-            mediaInput.close()
             return null
         }
+
+        try {
+            thumbnailPipes.execute {
+                writeThumbnailPipe(
+                    publicDocumentId = publicDocumentId,
+                    documentId = documentId,
+                    entrySize = entry.size,
+                    entryModTime = entry.modTime,
+                    mimeType = mimeType,
+                    bucket = bucket,
+                    thumbnailOutput = pipe[1],
+                    signal = signal,
+                )
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to schedule thumbnail task", e)
+            try {
+                pipe[0].close()
+            } catch (_: IOException) {
+            }
+            try {
+                pipe[1].close()
+            } catch (_: IOException) {
+            }
+            return null
+        }
+
+        return AssetFileDescriptor(pipe[0], 0, AssetFileDescriptor.UNKNOWN_LENGTH)
     }
 
     /**
@@ -991,7 +1072,9 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
                 }
             }
         }.also {
-            CoverIndexAccess.withSelected(context!!) { store -> store.invalidate(RemoteDocuments.toPublic(it)) }
+            val createdPublic = RemoteDocuments.toPublic(it)
+            CoverIndexAccess.withSelected(context!!) { store -> store.invalidate(createdPublic) }
+            invalidateThumbnailCache(createdPublic)
             notifyChildrenChanged(parentDocumentId)
         }.let(RemoteDocuments::toPublic)
     }
@@ -1024,17 +1107,20 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         val (baseName, ext) = splitExt(displayName, documentIsDir(documentId))
         val base = Rcbridge.rbPathJoin(parent, baseName)
 
-        return retryUnique(base, ext, ConflictDetection.EEXIST) { target ->
-            val error = RbError()
-            if (!Rcbridge.rbDocRename(documentId, target, error)) throw error.toException("rbDocRename")
-        }.also {
-            CoverIndexAccess.withSelected(context!!) { store ->
-                store.invalidate(publicDocumentId)
-                store.invalidate(RemoteDocuments.toPublic(it))
+        return coverReadGate.withMutation(publicDocumentId) {
+            retryUnique(base, ext, ConflictDetection.EEXIST) { target ->
+                val error = RbError()
+                if (!Rcbridge.rbDocRename(documentId, target, error)) throw error.toException("rbDocRename")
+            }.also {
+                val renamedPublic = RemoteDocuments.toPublic(it)
+                CoverIndexAccess.withSelected(context!!) { store ->
+                    store.invalidate(publicDocumentId)
+                    store.invalidate(renamedPublic)
+                }
+                invalidateThumbnailCache(publicDocumentId)
+                invalidateThumbnailCache(renamedPublic)
             }
-            notifyChildrenChanged(parent)
-            // DocumentsProvider calls revokeDocumentPermission() already.
-        }.let(RemoteDocuments::toPublic)
+        }.also { notifyChildrenChanged(parent) }.let(RemoteDocuments::toPublic)
     }
 
     /**
@@ -1055,13 +1141,15 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         // A reader may have closed the last page it copied into a CBZ before
         // Android delivers the proxy descriptor's release callback.
         waitForSourceDescriptors(documentId, includeReaders = true)
-        val error = RbError()
-        if (!Rcbridge.rbDocRemove(documentId, true, error)
-            && error.code.toInt() != OsConstants.ENOENT) {
-            throw error.toException("rbDocRemove")
+        coverReadGate.withMutation(publicDocumentId) {
+            val error = RbError()
+            if (!Rcbridge.rbDocRemove(documentId, true, error)
+                && error.code.toInt() != OsConstants.ENOENT) {
+                throw error.toException("rbDocRemove")
+            }
+            CoverIndexAccess.withSelected(context!!) { it.invalidate(publicDocumentId) }
+            invalidateThumbnailCache(publicDocumentId)
         }
-
-        CoverIndexAccess.withSelected(context!!) { it.invalidate(publicDocumentId) }
         val (parent, _) = splitPath(documentId)
         notifyChildrenChanged(parent)
 
@@ -1126,15 +1214,22 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         val (baseName, ext) = splitExt(fileName, documentIsDir(sourceDocumentId))
         val targetBaseDocumentId = Rcbridge.rbPathJoin(targetParentDocumentId, baseName)
 
-        return retryUnique(targetBaseDocumentId, ext, ConflictDetection.STAT) { target ->
-            commitDependentOperation("rbDocCopyOrMove") { mutationError ->
-                Rcbridge.rbDocCopyOrMove(sourceDocumentId, target, copy, mutationError)
+        val publicSource = RemoteDocuments.toPublic(sourceDocumentId)
+        return coverReadGate.withMutation(publicSource) {
+            retryUnique(targetBaseDocumentId, ext, ConflictDetection.STAT) { target ->
+                commitDependentOperation("rbDocCopyOrMove") { mutationError ->
+                    Rcbridge.rbDocCopyOrMove(sourceDocumentId, target, copy, mutationError)
+                }
+            }.also {
+                val targetPublic = RemoteDocuments.toPublic(it)
+                CoverIndexAccess.withSelected(context!!) { store ->
+                    if (!copy) store.invalidate(publicSource)
+                    store.invalidate(targetPublic)
+                }
+                if (!copy) invalidateThumbnailCache(publicSource)
+                invalidateThumbnailCache(targetPublic)
             }
         }.also {
-            CoverIndexAccess.withSelected(context!!) { store ->
-                if (!copy) store.invalidate(RemoteDocuments.toPublic(sourceDocumentId))
-                store.invalidate(RemoteDocuments.toPublic(it))
-            }
             notifyChildrenChanged(sourceParentDocumentId)
             notifyChildrenChanged(targetParentDocumentId)
         }
@@ -1180,18 +1275,66 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         }.let(RemoteDocuments::toPublic)
     }
 
+    private fun enqueueClosedCover(capture: OfflineCovers.Capture, writtenDoc: String) {
+        try {
+            coverSaves.execute {
+                capture.use {
+                    try {
+                        saveClosedCover(capture, writtenDoc)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Could not save closed gallery cover (${e.javaClass.simpleName})")
+                    }
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            capture.close()
+        }
+    }
+
+    private fun saveClosedCover(capture: OfflineCovers.Capture, writtenDoc: String) {
+        PerformanceController.providerLock.read {
+            coverReadGate.withRead(capture.cover) { readAndPublishClosedCover(capture, writtenDoc) }
+        }
+    }
+
+    private fun readAndPublishClosedCover(capture: OfflineCovers.Capture, writtenDoc: String) {
+        if (!capture.isCurrent() || RemoteDocuments.toNative(capture.cover) != writtenDoc) return
+        val (remote, config) = remoteConfigForDocument(writtenDoc)
+        fun checkAccess() {
+            enforceNotBlocked(remote, config)
+            if (!capture.isCurrent()) throw IOException("Gallery cover changed")
+        }
+        fun stat(publicId: String): CoverStat? =
+            Rcbridge.rbDocStat(RemoteDocuments.toNative(publicId), RbError())?.publicCoverStat()
+
+        checkAccess()
+        val cover = stat(capture.cover) ?: return
+        if (!OsConstants.S_ISREG(cover.mode.toInt()) || cover.size !in 1..OfflineCovers.MAX_BYTES.toLong()) return
+        capture.requireSpace(cover.size)
+        val directory = stat(capture.root) ?: return
+        val album = stat(capture.album) ?: return
+        val bytes = readCoverFromVfs(writtenDoc, cover, ::checkAccess)
+        checkAccess()
+        capture.publish(directory, album, cover, bytes)
+    }
+
     private inner class ProxyFd(
         private val ioThread: HandlerThread,
+        private val publicDocumentId: String,
         private val documentId: String,
         private val initialSize: Long,
         val isWrite: Boolean,
         private val allowsImagePrefetch: Boolean,
         private val chapterFile: ChapterFile?,
+        private val saveCover: Boolean,
+        private val trackForegroundReads: Boolean,
     ) : ProxyFileDescriptorCallback() {
         private val callerUid = android.os.Binder.getCallingUid()
         private var observedRead = false
         private var chapter: OpenChapters.Chapter? = null
-        private var coverWrite: Closeable? = null
+        private var coverWrite: CoverWrite? = null
+        private var wroteBytes = false
+        private var writeFailed = false
         @Volatile private var opened: RbFile? = null
         val components by lazy { splitComponents(documentId) }
         var released = false
@@ -1202,13 +1345,13 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             if (released) throw ErrnoException("proxy", OsConstants.EBADF)
             val error = RbError()
             if (isWrite && documentId.endsWith("/.thumb")) {
-                coverWrite = CoverIndexAccess.beginWrite(context!!, RemoteDocuments.toPublic(documentId))
+                coverWrite = CoverIndexAccess.beginWrite(context!!, publicDocumentId)
             }
             try {
                 opened = Rcbridge.rbDocOpen(documentId, flags.toLong(), FILE_PERMS.toLong(), error)
                     ?: throw error.toException("rbDocOpen")
             } catch (e: Throwable) {
-                coverWrite?.close()
+                coverWrite?.finish(CoverWriteResult.FAILED)
                 throw e
             }
             chapter = chapterFile?.let(ChapterPrefetch::open)
@@ -1245,7 +1388,11 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             }
 
             val error = RbError()
-            val read = ImagePrefetch.beginRead(callerUid, documentId, !observedRead, allowsImagePrefetch && !isWrite)
+            val read = if (trackForegroundReads) {
+                ImagePrefetch.beginRead(callerUid, documentId, !observedRead, allowsImagePrefetch && !isWrite)
+            } else {
+                null
+            }
             var first = false
             var gotBytes = false
             try {
@@ -1256,8 +1403,10 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
                 if (gotBytes) observedRead = true
                 return n.toInt()
             } finally {
-                ImagePrefetch.endRead(context!!.applicationContext, read, first, initialSize)
-                if (gotBytes) chapter?.let { ChapterPrefetch.read(context!!.applicationContext, it) }
+                if (trackForegroundReads) {
+                    ImagePrefetch.endRead(context!!.applicationContext, read, first, initialSize)
+                    if (gotBytes) chapter?.let { ChapterPrefetch.read(context!!.applicationContext, it) }
+                }
             }
         }
 
@@ -1268,19 +1417,27 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             }
 
             val error = RbError()
-            val n = handle.writeAt(data, size.toLong(), offset, error)
-            if (n < 0) {
-                throw error.toException("RbFile.writeAt")
+            var written = -1L
+            try {
+                written = handle.writeAt(data, size.toLong(), offset, error)
+                if (written < 0) throw error.toException("RbFile.writeAt")
+                if (written > 0) wroteBytes = true
+                return written.toInt()
+            } finally {
+                if (written != size.toLong()) writeFailed = true
             }
-            return n.toInt()
         }
 
         override fun onFsync() {
             debugLog("onFsync()")
 
             val error = RbError()
-            if (!handle.flush(error)) {
-                throw error.toException("RbFile.flush")
+            var flushed = false
+            try {
+                flushed = handle.flush(error)
+                if (!flushed) throw error.toException("RbFile.flush")
+            } finally {
+                if (!flushed) writeFailed = true
             }
         }
 
@@ -1332,14 +1489,26 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             }
 
             val error = RbError()
-            val closed = try {
-                handle.close(error)
+            var closed = false
+            try {
+                closed = handle.close(error)
             } finally {
                 synchronized(descriptorMonitor) {
                     openDescriptors.remove(this)
                     descriptorMonitor.notifyAll()
                 }
-                coverWrite?.close()
+                coverWrite?.let { write ->
+                    val result = when {
+                        !closed || writeFailed -> CoverWriteResult.FAILED
+                        !wroteBytes -> CoverWriteResult.UNCHANGED
+                        saveCover -> CoverWriteResult.WRITTEN
+                        else -> CoverWriteResult.FAILED
+                    }
+                    write.finish(result)?.let { enqueueClosedCover(it, documentId) }
+                }
+                if (isWrite && wroteBytes) {
+                    invalidateThumbnailCache(publicDocumentId)
+                }
             }
             if (!closed) {
                 val exception = error.toException("RbFile.close")
@@ -1374,47 +1543,111 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         }
     }
 
-    private inner class ThumbnailTask(
-        private val documentId: String,
-        private val mediaInput: ParcelFileDescriptor,
-        private val thumbnailOutput: ParcelFileDescriptor,
-        private val mimeType: String,
-        private val sizeHint: Point,
-        private val signal: CancellationSignal?,
-    ) : Runnable {
-        override fun run() {
-            debugLog("ThumbnailTask[$documentId].run()")
-
-            // Since we're accessing the data through ProxyFd, we don't need to try and keep the
-            // process alive during this process.
-
-            mediaInput.use { input ->
-                // We'll try to close with an error message if possible, in case the client is able
-                // to make use of that. There's no other way of indicating an error or that a
-                // thumbnail is unavailable. A client that doesn't check for errors will just see an
-                // empty file.
-                ParcelFileDescriptor.AutoCloseOutputStream(thumbnailOutput).use { output ->
-                    try {
-                        val bitmap = Thumbnailer.createThumbnail(
-                            input.fileDescriptor,
-                            mimeType,
-                            Size(sizeHint.x, sizeHint.y),
-                            signal,
-                        )
-
-                        try {
-                            signal?.throwIfCanceled()
-
-                            bitmap.compress(Bitmap.CompressFormat.PNG, 0, output)
-                        } finally {
-                            bitmap.recycle()
-                        }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Failed to generate thumbnail", e)
-                        thumbnailOutput.closeWithError(e.toSingleLineString())
-                    }
+    private fun writeThumbnailPipe(
+        publicDocumentId: String,
+        documentId: String,
+        entrySize: Long,
+        entryModTime: Long,
+        mimeType: String,
+        bucket: Int,
+        thumbnailOutput: ParcelFileDescriptor,
+        signal: CancellationSignal?,
+    ) {
+        debugLog("writeThumbnailPipe[$documentId]($bucket)")
+        val key = ThumbnailPipeline.Key(publicDocumentId, entrySize, entryModTime, bucket)
+        var outputClosed = false
+        try {
+            val bytes = thumbnailPipeline.submit(key, signal) { sharedSignal ->
+                generateAndCacheThumbnail(
+                    publicDocumentId = publicDocumentId,
+                    entrySize = entrySize,
+                    entryModTime = entryModTime,
+                    mimeType = mimeType,
+                    bucket = bucket,
+                    signal = sharedSignal,
+                )
+            }
+            outputClosed = true
+            ParcelFileDescriptor.AutoCloseOutputStream(thumbnailOutput).use { output ->
+                output.write(bytes)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to generate thumbnail", e)
+            if (!outputClosed) {
+                outputClosed = true
+                try {
+                    thumbnailOutput.closeWithError(e.toSingleLineString())
+                } catch (closeError: IOException) {
+                    Log.w(TAG, "Failed to close thumbnail pipe with error", closeError)
+                }
+            }
+        } finally {
+            if (!outputClosed) {
+                try {
+                    thumbnailOutput.close()
+                } catch (_: IOException) {
                 }
             }
         }
+    }
+
+    private fun generateAndCacheThumbnail(
+        publicDocumentId: String,
+        entrySize: Long,
+        entryModTime: Long,
+        mimeType: String,
+        bucket: Int,
+        signal: CancellationSignal,
+    ): ByteArray {
+        val cache = try {
+            ThumbnailCache.get(context!!)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to open thumbnail cache", e)
+            null
+        }
+        val cacheGeneration = cache?.currentGeneration()
+        val bytes = openDocumentInternal(
+            publicDocumentId = publicDocumentId,
+            mode = "r",
+            signal = signal,
+            trackForegroundReads = false,
+        ).use { input ->
+            val bitmap = Thumbnailer.createThumbnail(
+                input.fileDescriptor,
+                mimeType,
+                Size(bucket, bucket),
+                signal,
+            )
+            try {
+                signal.throwIfCanceled()
+                ByteArrayOutputStream().use { out ->
+                    if (!bitmap.compress(Bitmap.CompressFormat.JPEG, THUMBNAIL_JPEG_QUALITY, out)) {
+                        throw IOException("Failed to compress thumbnail")
+                    }
+                    out.toByteArray()
+                }
+            } finally {
+                bitmap.recycle()
+            }
+        }
+
+        signal.throwIfCanceled()
+        if (cache != null) {
+            try {
+                cache.put(
+                    publicDocumentId,
+                    entrySize,
+                    entryModTime,
+                    THUMBNAIL_MIME_TYPE,
+                    bucket,
+                    bytes,
+                    expectedGeneration = cacheGeneration,
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to persist thumbnail in cache", e)
+            }
+        }
+
+        return bytes
     }
 }

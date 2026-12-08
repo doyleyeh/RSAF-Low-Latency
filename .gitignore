@@ -31,3 +31,23 @@ local.properties
 *.bundle
 *.apk
 *.aab
+
+# Local planning, unpublished reports, and developer settings
+/.codex/
+/.claude/
+/.superpowers/
+/docs/superpowers/
+/docs/local/
+/docs/RSAF_V4_18_VS_R24.zh-TW.md
+.kotlin/
+
+# Local credentials and signing material
+.env.*
+!.env.example
+*.pfx
+*.key
+*.kdbx
+id_rsa
+id_ed25519
+credentials.json
+service-account*.json

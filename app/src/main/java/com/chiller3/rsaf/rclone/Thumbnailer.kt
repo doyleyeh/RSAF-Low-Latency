@@ -36,6 +36,14 @@ import kotlin.math.max
  */
 object Thumbnailer {
     private const val PRE_Q_MEM_SIZE_LIMIT = 8L * 1024 * 1024
+    private const val MAX_EARLY_VIDEO_THUMBNAIL_US = 5_000_000L
+
+    internal fun videoThumbnailTimesUs(durationMs: Long): List<Long> {
+        if (durationMs <= 0L) return listOf(0L)
+        val earlyUs = minOf(durationMs * 1000L / 10L, MAX_EARLY_VIDEO_THUMBNAIL_US)
+        val midUs = durationMs * 1000L / 2L
+        return listOf(earlyUs, midUs, 0L).distinct()
+    }
 
     /** Set desired image scale before decoding to reduce memory usage. */
     private class SubsampleDuringDecode(
@@ -249,7 +257,8 @@ object Thumbnailer {
 
     /**
      * Get the embedded thumbnail from a video file. If the file does not have one, then a thumbnail
-     * is created from the closest keyframe at the half point of the video.
+     * is created from the closest early keyframe, falling back to the midpoint and start of the
+     * video.
      */
     private fun createVideoThumbnail(
         fd: FileDescriptor,
@@ -280,16 +289,22 @@ object Thumbnailer {
             val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLong() ?: throw IOException("Failed to get video duration")
 
-            val thumbnailUs = durationMs * 1000 / 2
             val option = MediaMetadataRetriever.OPTION_CLOSEST_SYNC
 
-            signal?.throwIfCanceled()
+            for (thumbnailUs in videoThumbnailTimesUs(durationMs)) {
+                signal?.throwIfCanceled()
 
-            return if (sizeHint.width >= width && sizeHint.height >= height) {
-                retriever.getFrameAtTime(thumbnailUs, option)
-            } else {
-                retriever.getScaledFrameAtTime(thumbnailUs, option, sizeHint.width, sizeHint.height)
-            } ?: throw IOException("Failed to extract frame from video")
+                val frame = if (sizeHint.width >= width && sizeHint.height >= height) {
+                    retriever.getFrameAtTime(thumbnailUs, option)
+                } else {
+                    retriever.getScaledFrameAtTime(thumbnailUs, option, sizeHint.width, sizeHint.height)
+                }
+                if (frame != null) {
+                    return frame
+                }
+            }
+
+            throw IOException("Failed to extract frame from video")
         } finally {
             retriever.release()
         }

@@ -15,10 +15,10 @@ Upstream RSAF already provides the picker integration and rclone backends. This 
 |---|---|
 | Edits documents or exports backups | A new export can use either upload mode. If the app repeatedly saves the same document, stock uploads can overwrite an intervening edit. Managed uploads check the existing file and preserve the new bytes if a replacement cannot be verified. |
 | Browses or organizes files | A SAF file manager can list folders and request create, rename, copy, move or delete operations where the backend supports them. Deleting a cloud file here can delete it in Drive. |
-| Reads a sequence of separate images | With image prefetch enabled, reading the beginning of three consecutive numbered files can warm upcoming images. For example, `001.webp` through `003.webp` can warm `004.webp`. It can also resolve the next numbered filename under the same folder grant. |
+| Reads a sequence of separate images | After listing a folder, reading two adjacent images can warm more images in the same direction. Opening numbered files directly requires three consecutive forward reads. |
 | Opens a ZIP or CBZ archive | The app sees one file and can seek within it. Full read caching can reuse previously fetched byte ranges. The app controls when to open the next archive. |
 
-Image prefetch accepts JPEG, PNG, WebP, GIF and AVIF files up to 5 MiB each. It waits for a stable, validated, unmetered network and enabled transfers. A cache can contain only part of a file. Keep a local copy of anything you need to open fully offline. [Read caching and prefetch](docs/PROFILES.md)
+Image prefetch accepts JPEG, PNG, WebP, GIF, AVIF, HEIC and HEIF files up to 15 MiB each. It waits for a stable, validated, unmetered network and enabled transfers. A cache can contain only part of a file. Keep a local copy of anything you need to open fully offline. [Read caching and prefetch](docs/PROFILES.md)
 
 ## Reading with Mihon and EhViewer
 
@@ -39,6 +39,24 @@ Install the signed ARM64 APK for a recent phone, or the universal APK for anothe
 2. **Open a file.** In your app, choose **Open**. Select the RSAF connection from the Android picker’s side menu, then a file your app supports. If you see only a photo gallery, look for **Browse** or **Files**. To browse from RSAF itself, tap the connection name and **Open remote**.
 3. **Save and verify.** Choose **Save as** or **Export**, select the connection and save a small test file under a new name. An app that imports a private copy may require an explicit export for later edits. Open the saved file independently in Drive on the web or another device and check its contents. The save dialog can close before the upload finishes.
 4. **Grant a folder.** Choose **Select folder** or **Backup location**, open a dedicated subfolder and tap **Use this folder → Allow**. Each app needs its own grant and can retain it by requesting persistent permission. [RSAF user guide](docs/USER_GUIDE.md) · [Android document access](https://developer.android.com/training/data-storage/shared/documents-files)
+
+## End-to-end privacy (`rclone crypt`) and thumbnails
+
+> [!NOTE]
+> The Drive-backed `crypt` **Read cache and prefetch (stock writes)** switch, configurable persistent thumbnail cache (default 256 MiB, adjustable 64–2048 MiB), and **Media thumbnails** pre-warming are newer than the **r30** release and require building from the current source (or installing a newer build).
+
+To prevent Google or anyone inspecting Google Drive from viewing file contents, filenames, or folder names, wrap a Google Drive remote with `rclone crypt`.
+
+- **Synchronous writes only:** `crypt` remotes always use stock synchronous uploads—Drive managed async writeback is never enabled on `crypt` connections.
+- **Full Drive read acceleration:** Enabling **Read cache and prefetch (stock writes)** on a Drive-backed `crypt` remote still gives you Drive VFS read caching, directory cache + `ChangeNotify`, unified 2-read bidirectional image prefetch (up to 15 MiB, including `heic`/`heif`), Mihon CBZ chapter prefetch, the persistent private thumbnail cache (default 256 MiB, adjustable 64–2048 MiB), **EhViewer offline covers**, and opt-in VFS-bypassing **Media thumbnails** pre-warming.
+- **Recommended file manager:** Use **Material Files** for full standard `openDocumentThumbnail` support so cached image and video thumbnails display immediately.
+
+Follow the step-by-step guide—covering Google Cloud Drive API OAuth setup, the isolated two-layer `crypt` layout, App lock, and key backup—in [Setup: End-to-end privacy with `rclone crypt`](docs/SETUP.md#end-to-end-privacy-with-rclone-crypt-on-google-drive).
+
+## Companion tool: Move Tasker
+
+- **[Move Tasker](https://github.com/doyleyeh/move_tasker):** Companion Android automation app for moving or copying large batches of on-device files and folders into Google Drive—including encrypted `crypt` remotes mounted via RSAF SAF—for automated encrypted backups.
+- **Migrating large existing cloud folders:** Use desktop `rclone copy` + `rclone cryptcheck` with a personal Drive API Desktop OAuth client to avoid using phone battery and bandwidth. [Backup and migration guide](docs/SETUP.md#automated-backups-and-migrating-existing-cloud-folders)
 
 ## Choose how Drive writes and prefetch work
 

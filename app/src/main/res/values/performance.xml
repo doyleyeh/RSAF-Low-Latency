@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-only -->
 <resources>
     <string name="offline_covers_title">EhViewer offline covers</string>
-    <string name="offline_covers_hint">Choose the Drive folder that contains your downloaded galleries. RSAF keeps their existing .thumb covers in private storage for EhViewer and checks for updates daily on an unmetered network.</string>
+    <string name="offline_covers_hint">Choose the Drive folder that contains your downloaded galleries. RSAF privately saves each .thumb when EhViewer finishes writing it. A daily scan on an unmetered network picks up other covers.</string>
     <string name="offline_covers_select">Choose download folder</string>
     <string name="offline_covers_saved">%1$s · %2$d covers saved on this device</string>
     <string name="offline_covers_progress">Checking galleries · %1$d of %2$d</string>
@@ -11,8 +11,28 @@
     <string name="offline_covers_refresh">Refresh covers now</string>
     <string name="offline_covers_remove">Remove saved covers</string>
     <string name="offline_covers_remove_hint">Stop refreshing this folder and remove its offline cover copies from this device. Your galleries stay on Drive.</string>
-    <string name="offline_covers_wrong_folder">Choose your EhViewer downloads folder inside a Google Drive connection in RSAF.</string>
+    <string name="offline_covers_wrong_folder">Choose your EhViewer downloads folder inside a Google Drive or encrypted Drive (crypt) connection in RSAF.</string>
     <string name="offline_covers_unavailable">Could not access saved covers.</string>
+    <string name="media_thumbnails_title">Media thumbnails</string>
+    <string name="media_thumbnails_hint">RSAF caches generated image and video thumbnails in private storage. Optionally add one or more Google Drive or encrypted Drive (crypt) media folders to pre-warm thumbnails in the background without filling the VFS cache.</string>
+    <string name="media_thumbnails_cache_stats">%1$d cached thumbnails · %2$s of %3$d MiB limit</string>
+    <string name="media_thumbnails_cache_limit_label">Thumbnail cache limit (MiB)</string>
+    <string name="media_thumbnails_cache_limit_apply">Apply limit</string>
+    <string name="media_thumbnails_cache_limit_applied">Thumbnail cache limit updated.</string>
+    <string name="media_thumbnails_clear_cache">Clear thumbnail cache</string>
+    <string name="media_thumbnails_select_folder">Choose media folder</string>
+    <string name="media_thumbnails_add_folder">Add media folder</string>
+    <string name="media_thumbnails_folder_exists">This folder is already in the pre-warm list.</string>
+    <string name="media_thumbnails_folder_remove">Remove · %1$s</string>
+    <string name="media_thumbnails_progress">Pre-warming thumbnails · %1$d of %2$d</string>
+    <string name="media_thumbnails_pending">Waiting to pre-warm</string>
+    <string name="media_thumbnails_cache_full">Thumbnail cache limit reached. Pre-warming stopped to preserve existing thumbnails.</string>
+    <string name="media_thumbnails_errors">Skipped %1$d items that could not be pre-warmed.</string>
+    <string name="media_thumbnails_prewarm_now">Pre-warm thumbnails now</string>
+    <string name="media_thumbnails_remove_folder">Remove pre-warm folder</string>
+    <string name="media_thumbnails_remove_hint">Stop background thumbnail pre-warming for %1$s. Existing cached thumbnails remain until cleared, and your files stay on Drive.</string>
+    <string name="media_thumbnails_wrong_folder">Choose a folder inside a Google Drive or encrypted Drive (crypt) connection with thumbnails enabled in RSAF.</string>
+    <string name="media_thumbnails_unavailable">Could not access media thumbnail settings.</string>
     <string name="performance_prefetch_opt_in">Enable speculative image prefetch</string>
     <string name="performance_mihon_chapter_prefetch">Prefetch whole chapters in Mihon</string>
     <string name="performance_prefetch_pages">Image prefetch window (0 disables)</string>
@@ -24,6 +44,10 @@
     <string name="performance_prefetch_with_stock_writes">Prefetch images with stock uploads</string>
     <string name="performance_prefetch_with_stock_writes_summary">Allow this Drive connection to cache numbered images or Mihon CBZ chapters while using standard uploads. Choose which to enable in Performance and cache.</string>
     <string name="performance_prefetch_requires_full_cache">For image prefetch, set vfs_cache_mode to full in Custom VFS options or remove that override.</string>
+    <string name="performance_crypt_async_unsupported_title">Drive async writeback unavailable</string>
+    <string name="performance_crypt_async_unsupported_summary">Drive managed async writeback cannot be used on encrypted (crypt) remotes. Writes on this connection always use stock synchronous uploads.</string>
+    <string name="performance_crypt_read_cache_prefetch">Read cache and prefetch (stock writes)</string>
+    <string name="performance_crypt_read_cache_prefetch_summary">Apply Drive read cache, directory cache, and reader prefetch (numbered images or Mihon CBZ chapters) while keeping stock synchronous uploads. Choose which to enable in Performance and cache.</string>
     <string name="performance_active">Active profile · %1$s</string>
     <string name="performance_storage">%1$s cached of %2$s target · %3$s free on device</string>
     <string name="performance_queue">%1$d pending (%2$s) · %3$d uploading · %4$d completed</string>

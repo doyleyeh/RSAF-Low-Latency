@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -480,4 +481,100 @@ func TestOtherEmptyCacheEntriesStayProtected(t *testing.T) {
 	for _, name := range []string{"dirty", "old-commit", "source", "size-mismatch", "nonempty", "orphan", "unknown"} {
 		require.FileExists(t, filepath.Join(root, "vfs", "Reader", name))
 	}
+}
+
+func TestCryptOnDriveUsesStockPrefetchModeNotManagedDrive(t *testing.T) {
+	storageTestConfig(t)
+	store := config.Data()
+	store.SetValue("RawDrive", "type", "drive")
+	store.SetValue("DriveAlias", "type", "alias")
+	store.SetValue("DriveAlias", "remote", "RawDrive:Vault")
+	store.SetValue("VaultCrypt", "type", "crypt")
+	store.SetValue("VaultCrypt", "remote", "DriveAlias:Media")
+	store.SetValue("DirectCrypt", "type", "crypt")
+	store.SetValue("DirectCrypt", "remote", "RawDrive:Direct")
+	store.SetValue("LocalDir", "type", "local")
+	store.SetValue("LocalCrypt", "type", "crypt")
+	store.SetValue("LocalCrypt", "remote", "LocalDir:/tmp")
+	store.SetValue("InlineCrypt", "type", "crypt")
+	store.SetValue("InlineCrypt", "remote", ":drive:Media")
+	store.SetValue("CycleA", "type", "crypt")
+	store.SetValue("CycleA", "remote", "CycleB:")
+	store.SetValue("CycleB", "type", "crypt")
+	store.SetValue("CycleB", "remote", "CycleA:")
+
+	// 9-hop chain: TooDeepCrypt -> Hop1 -> ... -> Hop8 -> RawDrive (depth > 8).
+	prev := "TooDeepCrypt"
+	for i := 1; i <= 8; i++ {
+		next := fmt.Sprintf("Hop%d", i)
+		store.SetValue(prev, "type", "crypt")
+		store.SetValue(prev, "remote", next+":")
+		prev = next
+	}
+	store.SetValue(prev, "type", "crypt")
+	store.SetValue(prev, "remote", "RawDrive:")
+
+	// 8-hop chain: MaxDepthCrypt -> MaxHop1 -> ... -> MaxHop7 -> RawDrive (depth == 8).
+	prev = "MaxDepthCrypt"
+	for i := 1; i <= 7; i++ {
+		next := fmt.Sprintf("MaxHop%d", i)
+		store.SetValue(prev, "type", "crypt")
+		store.SetValue(prev, "remote", next+":")
+		prev = next
+	}
+	store.SetValue(prev, "type", "crypt")
+	store.SetValue(prev, "remote", "RawDrive:")
+
+	require.Equal(t, "direct", RbRemoteDriveBacking("RawDrive:"))
+	require.Equal(t, "direct", RbRemoteDriveBacking("RawDrive"))
+	require.Equal(t, "crypt_drive", RbRemoteDriveBacking("DirectCrypt:"))
+	require.Equal(t, "crypt_drive", RbRemoteDriveBacking("DirectCrypt"))
+	require.Equal(t, "crypt_drive", RbRemoteDriveBacking("VaultCrypt:"))
+	require.Equal(t, "crypt_drive", RbRemoteDriveBacking("MaxDepthCrypt:"))
+	require.Equal(t, "", RbRemoteDriveBacking("LocalCrypt:"))
+	require.Equal(t, "", RbRemoteDriveBacking("DriveAlias:"))
+	require.Equal(t, "", RbRemoteDriveBacking("InlineCrypt:"))
+	require.Equal(t, "", RbRemoteDriveBacking("CycleA:"))
+	require.Equal(t, "", RbRemoteDriveBacking("TooDeepCrypt:"))
+	require.Equal(t, "", RbRemoteDriveBacking(""))
+	require.Equal(t, "", RbRemoteDriveBacking("Missing:"))
+
+	require.Equal(t, stockDrive, driveModeFor("VaultCrypt:"))
+	require.False(t, managesDrive("VaultCrypt:"))
+
+	store.SetValue("VaultCrypt", "rsaf:performance_disabled", "false")
+	require.Equal(t, stockDrive, driveModeFor("VaultCrypt:"))
+	require.False(t, managesDrive("VaultCrypt:"))
+
+	store.SetValue("VaultCrypt", "rsaf:prefetch_with_stock_writes", "true")
+	require.Equal(t, prefetchStockDrive, driveModeFor("VaultCrypt:"))
+	require.False(t, managesDrive("VaultCrypt:"))
+
+	store.SetValue("LocalCrypt", "rsaf:prefetch_with_stock_writes", "true")
+	require.Equal(t, stockDrive, driveModeFor("LocalCrypt:"))
+}
+
+func TestCryptOnDriveStockPrefetchEnablesFullReadCacheAndPrefetch(t *testing.T) {
+	storageTestConfig(t)
+	paused.Store(false)
+	const section, remote, page = "VaultCrypt", "VaultCrypt:", "001.jpg"
+	backendDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(backendDir, page), []byte("image"), 0600))
+	backend, err := fs.NewFs(context.Background(), backendDir)
+	require.NoError(t, err)
+	cache.Put(remote, backend)
+
+	store := config.Data()
+	store.SetValue("RawDrive", "type", "drive")
+	store.SetValue(section, "type", "crypt")
+	store.SetValue(section, "remote", "RawDrive:Vault")
+	store.SetValue(section, "rsaf:prefetch_with_stock_writes", "true")
+
+	v, err := getVfs(remote)
+	require.NoError(t, err)
+	require.Equal(t, vfscommon.CacheModeFull, v.Opt.CacheMode)
+	require.False(t, v.Opt.SafeWriteback)
+	require.Zero(t, v.Opt.WriteBack)
+	require.Equal(t, stockPrefetchCachePrefix+section, v.Opt.CacheNamespace)
+	require.True(t, RbPerformanceCanPrefetch(remote+page))
 }

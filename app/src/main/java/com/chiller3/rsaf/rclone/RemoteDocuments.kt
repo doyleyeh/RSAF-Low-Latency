@@ -26,6 +26,7 @@ import kotlin.concurrent.write
 internal object RemoteDocuments {
     internal data class Binding(val id: String, val fingerprint: String)
 
+    private lateinit var appContext: Context
     private lateinit var file: AtomicFile
     private var saved: Map<String, Binding>? = null
     private var loaded = false
@@ -36,9 +37,11 @@ internal object RemoteDocuments {
     @Volatile private var upToDate = false
 
     fun init(context: Context) = PerformanceController.providerLock.write {
+        appContext = context.applicationContext
         file = AtomicFile(File(context.noBackupFilesDir, "document-roots.json"))
         privateCacheDirs = listOf(File(context.filesDir, "rclone"), File(context.cacheDir, "rclone"),
-            File(context.noBackupFilesDir, "offline-covers")).map { it.canonicalFile }
+            File(context.noBackupFilesDir, "offline-covers"),
+            ThumbnailCache.privateDirectory(context)).map { it.canonicalFile }
         ReaderBackupFolders.init(context)
         loaded = false
         upToDate = false
@@ -113,6 +116,19 @@ internal object RemoteDocuments {
             val error = RbError()
             if (!Rcbridge.rbRetireConfigCaches(JSONArray(retired).toString(), error)) {
                 throw error.toException("retire reconfigured storage")
+            }
+            val thumbnails = ThumbnailCache.existing(appContext)
+            var removedAnyPrewarmRoot = false
+            for (name in retired) {
+                before?.get(name)?.let { previousBinding ->
+                    thumbnails?.purgeRemotePrefix(previousBinding.id)
+                    if (ThumbnailPrewarmStore.removeRootsForRemote(appContext, previousBinding.id)) {
+                        removedAnyPrewarmRoot = true
+                    }
+                }
+            }
+            if (removedAnyPrewarmRoot && ThumbnailPrewarmStore.selectedRoots(appContext).isEmpty()) {
+                ThumbnailPrewarmJob.cancel(appContext)
             }
         }) {
             val json = JSONObject()

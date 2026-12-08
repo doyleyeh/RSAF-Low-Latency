@@ -7,6 +7,7 @@ import android.system.OsConstants
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.chiller3.rsaf.rclone.CoverStat
+import com.chiller3.rsaf.rclone.CoverWriteResult
 import com.chiller3.rsaf.rclone.OfflineCovers
 import java.io.File
 import java.io.IOException
@@ -28,6 +29,117 @@ class OfflineCoversTest {
 
     private fun contents(fd: ParcelFileDescriptor?) =
         ParcelFileDescriptor.AutoCloseInputStream(requireNotNull(fd)).use { it.readBytes().decodeToString() }
+
+    @Test fun completedCoverWritesAreIndependentAndSurviveAnOlderLibraryListing() = withDirectory { dir ->
+        val directory = CoverStat(root, "books", 0, OsConstants.S_IFDIR.toLong(), 77)
+        val secondAlbum = album.copy(doc = "$root/Two", name = "Two")
+        val secondImage = image.copy(doc = "${secondAlbum.doc}/.thumb")
+        OfflineCovers(dir) { 0L }.use { store ->
+            store.select(root)
+            val first = requireNotNull(store.beginWrite(image.doc).finish(CoverWriteResult.WRITTEN))
+            val second = requireNotNull(store.beginWrite(secondImage.doc).finish(CoverWriteResult.WRITTEN))
+            val scan = store.beginScan(root)!!
+            first.use { assertTrue(it.publish(directory, album, image, "one".encodeToByteArray())) }
+            second.use { assertTrue(it.publish(directory, secondAlbum, secondImage, "two".encodeToByteArray())) }
+            store.finish(scan, emptySet())
+        }
+        OfflineCovers(dir) { 0L }.use { store ->
+            assertEquals(directory, store.stat(root))
+            assertEquals("one", contents(store.open(image.doc)))
+            assertEquals("two", contents(store.open(secondImage.doc)))
+        }
+    }
+
+    @Test fun onlyCurrentClosedWritesCanPublishTheirOwnGallery() = withDirectory { dir ->
+        val directory = CoverStat(root, "books", 0, OsConstants.S_IFDIR.toLong(), 77)
+        OfflineCovers(dir) { 0L }.use { store ->
+            store.select(root)
+            val writer = store.beginWrite(image.doc)
+            val overlapping = store.beginWrite(image.doc)
+            assertNull(overlapping.finish(CoverWriteResult.WRITTEN))
+            val old = requireNotNull(writer.finish(CoverWriteResult.WRITTEN))
+            val other = album.copy(doc = "$root/Two", name = "Two")
+            assertFalse(old.publish(directory, other, image.copy(doc = "${other.doc}/.thumb"),
+                "old".encodeToByteArray()))
+            assertNull(store.stat(root))
+            val replacement = store.beginWrite(image.doc)
+            assertFalse(old.isCurrent())
+            old.close()
+            val changed = requireNotNull(replacement.finish(CoverWriteResult.WRITTEN))
+            store.invalidate(album.doc)
+            assertFalse(changed.publish(directory, album, image, "old".encodeToByteArray()))
+            changed.close()
+            val beforeReselect = store.beginWrite(image.doc)
+            store.select(null)
+            store.select(root)
+            assertNull(beforeReselect.finish(CoverWriteResult.WRITTEN))
+            assertNull(store.beginWrite("$root/.hidden/.thumb").finish(CoverWriteResult.WRITTEN))
+            assertNull(store.beginWrite("$root/album/nested/.thumb").finish(CoverWriteResult.WRITTEN))
+            assertNull(store.beginWrite(image.doc).finish(CoverWriteResult.UNCHANGED))
+            assertEquals(0, store.count)
+        }
+    }
+
+    @Test fun libraryFolderEndingInColonCapturesOnlyItsOwnDirectChildren() = withDirectory { dir ->
+        val library = CoverStat("drive:books:", "books:", 0, OsConstants.S_IFDIR.toLong(), 77)
+        val child = album.copy(doc = "drive:books:/One")
+        val thumb = image.copy(doc = "drive:books:/One/.thumb")
+        OfflineCovers(dir) { 0L }.use { store ->
+            store.select(library.doc)
+            assertNull(store.beginWrite("drive:books:other/.thumb").finish(CoverWriteResult.WRITTEN))
+            requireNotNull(store.beginWrite(thumb.doc).finish(CoverWriteResult.WRITTEN)).use {
+                assertTrue(it.publish(library, child, thumb, "one".encodeToByteArray()))
+            }
+            assertEquals("one", contents(store.open(thumb.doc)))
+        }
+    }
+
+    @Test fun anEarlierSuccessfulWriteIsCapturedWhenTheLastWriterChangedNothing() = withDirectory { dir ->
+        OfflineCovers(dir) { 0L }.use { store ->
+            store.select(root)
+            val writer = store.beginWrite(image.doc)
+            val unchanged = store.beginWrite(image.doc)
+            assertNull(writer.finish(CoverWriteResult.WRITTEN))
+            val directory = CoverStat(root, "books", 0, OsConstants.S_IFDIR.toLong(), 77)
+            requireNotNull(unchanged.finish(CoverWriteResult.UNCHANGED)).use {
+                assertTrue(it.publish(directory, album, image, "one".encodeToByteArray()))
+            }
+            assertEquals("one", contents(store.open(image.doc)))
+        }
+    }
+
+    @Test fun aFailedWriterBlocksCaptureUntilAllOverlappingWritersClose() = withDirectory { dir ->
+        OfflineCovers(dir) { 0L }.use { store ->
+            store.select(root)
+            val failed = store.beginWrite(image.doc)
+            val second = store.beginWrite(image.doc)
+            assertNull(failed.finish(CoverWriteResult.FAILED))
+            val third = store.beginWrite(image.doc)
+            assertNull(second.finish(CoverWriteResult.WRITTEN))
+            assertNull(third.finish(CoverWriteResult.WRITTEN))
+            assertNull(store.open(image.doc))
+            requireNotNull(store.beginWrite(image.doc).finish(CoverWriteResult.WRITTEN)).close()
+        }
+    }
+
+    @Test fun failedCaptureLeavesNeitherLibraryMetadataNorUnreferencedBytes() = withDirectory { dir ->
+        val directory = CoverStat(root, "books", 0, OsConstants.S_IFDIR.toLong(), 77)
+        OfflineCovers(dir) { 0L }.use { store ->
+            store.select(root)
+            SQLiteDatabase.openDatabase(File(dir, "index.db").path, null, SQLiteDatabase.OPEN_READWRITE).use {
+                it.execSQL("CREATE TRIGGER reject_cover BEFORE INSERT ON covers " +
+                    "BEGIN SELECT RAISE(ABORT, 'test cover insertion failure'); END")
+            }
+            requireNotNull(store.beginWrite(image.doc).finish(CoverWriteResult.WRITTEN)).use { capture ->
+                assertThrows(android.database.sqlite.SQLiteException::class.java) {
+                    capture.publish(directory, album, image, "one".encodeToByteArray())
+                }
+            }
+            assertNull(store.stat(root))
+            assertNull(store.open(image.doc))
+            assertTrue(File(dir, "images").listFiles()!!.isEmpty())
+        }
+    }
 
     @Test fun anExistingIndexServesLibraryMetadataOnlyAfterVerifiedRootObservation() = withDirectory { dir ->
         val library = CoverStat(root, "books", 0, OsConstants.S_IFDIR.toLong(), 77)

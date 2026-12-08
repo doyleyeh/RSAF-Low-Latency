@@ -170,4 +170,8 @@
     <string name="performance_prefetch_with_stock_writes">使用原版寫入時預取圖片</string>
     <string name="performance_prefetch_with_stock_writes_summary">使用原版 Drive 上傳時，允許這個連線預讀編號圖片或 Mihon 的 CBZ 章節。請在「效能與快取」選擇要啟用的功能。</string>
     <string name="performance_prefetch_requires_full_cache">若要預取圖片，請在「自訂 VFS 選項」將 vfs_cache_mode 設為 full，或移除這項自訂設定。</string>
+    <string name="performance_crypt_async_unsupported_title">不支援 Drive 非同步寫回</string>
+    <string name="performance_crypt_async_unsupported_summary">加密（crypt）遠端儲存無法使用 Drive 受管理非同步寫回，此連線的寫入一律採用原版同步上傳。</string>
+    <string name="performance_crypt_read_cache_prefetch">讀取快取與預取（原版同步寫入）</string>
+    <string name="performance_crypt_read_cache_prefetch_summary">維持原版同步上傳，同時套用 Drive 讀取快取、目錄快取，並允許預讀編號圖片或 Mihon 的 CBZ 章節。請在「效能與快取」選擇要啟用的功能。</string>
 </resources>

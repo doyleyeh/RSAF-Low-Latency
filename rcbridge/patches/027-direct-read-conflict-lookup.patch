@@ -1,0 +1,27 @@
+diff --git a/vfs/vfscache/direct_read_conflict.go b/vfs/vfscache/direct_read_conflict.go
+new file mode 100644
+--- /dev/null
++++ b/vfs/vfscache/direct_read_conflict.go
+@@ -0,0 +1,22 @@
++package vfscache
++
++// HasPendingWrite reports whether name has an uncommitted local write,
++// upload/recovery issue, or pending rename source without copying the cache
++// index or treating clean read-only opens as conflicts.
++func (c *Cache) HasPendingWrite(name string) bool {
++	name = clean(name)
++	if c.PendingRenameSourceUnder(name) {
++		return true
++	}
++	c.mu.Lock()
++	item := c.item[name]
++	c.mu.Unlock()
++	if item == nil {
++		return false
++	}
++	item.mu.Lock()
++	pending := item.info.Dirty || item.info.WriterOpen || item.info.Editing ||
++		item.info.Conflict || item.info.Issue != "" || item.needsReplay || item.recoveryErr != nil
++	item.mu.Unlock()
++	return pending
++}

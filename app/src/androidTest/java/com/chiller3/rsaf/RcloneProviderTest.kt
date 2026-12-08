@@ -9,6 +9,7 @@ import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.system.Os
 import android.system.OsConstants
@@ -17,11 +18,13 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.chiller3.rsaf.binding.rcbridge.Rcbridge
 import com.chiller3.rsaf.rclone.CoverIndexAccess
 import com.chiller3.rsaf.rclone.CoverStat
+import com.chiller3.rsaf.rclone.DriveCoverSource
 import com.chiller3.rsaf.rclone.ImagePrefetch
 import com.chiller3.rsaf.rclone.OfflineCovers
 import com.chiller3.rsaf.rclone.PerformanceController
 import com.chiller3.rsaf.rclone.RcloneProvider
 import com.chiller3.rsaf.rclone.RcloneRpc
+import com.chiller3.rsaf.rclone.RemoteDocuments
 import com.chiller3.rsaf.rclone.registerProxyBeforeOpen
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -284,6 +287,103 @@ class RcloneProviderTest {
     }
 
     @Test
+    fun closingANewGalleryCoverPinsOnlyThatCoverWithoutARefresh() {
+        val store = OfflineCovers.get(appContext)
+        assumeTrue(store.root == null)
+        val library = docFromRoot("books")
+        val album = docFromRoot("books", "new gallery")
+        val existing = File(rootDir, "books/older gallery")
+        assertTrue(existing.mkdirs())
+        File(existing, ".thumb").writeText("existing cover")
+        val resolver = appContext.contentResolver
+        store.select(library)
+        try {
+            val galleryUri = DocumentsContract.createDocument(
+                resolver, docTreeUri(library, library), MIME_DIR, "new gallery",
+            )!!
+            val uri = DocumentsContract.createDocument(resolver, galleryUri, MIME_BINARY, ".thumb")!!
+            val cover = DocumentsContract.getDocumentId(uri)
+            val bytes = "complete gallery cover".toByteArray()
+            assertEquals("$album/.thumb", cover)
+
+            // EhViewer's ThumbDataContainer opens the newly created file with this default mode.
+            resolver.openOutputStream(uri)!!.use { writer ->
+                writer.write(bytes, 0, 5)
+                writer.flush()
+                assertEquals(null, store.stat(cover))
+                writer.write(bytes, 5, bytes.size - 5)
+            }
+            assertPrivatelySavedCover(store, cover, bytes)
+            assertNotNull(store.stat(library))
+            assertNotNull(store.stat(album))
+            assertEquals(1, store.count)
+            assertEquals(null, store.stat(docFromRoot("books", "older gallery", ".thumb")))
+        } finally {
+            store.select(null)
+        }
+    }
+
+    private fun assertPrivatelySavedCover(store: OfflineCovers, id: String, bytes: ByteArray) {
+        retryTimeout(10_000) {
+            val pinned = requireNotNull(store.open(id)) { "Closed .thumb was not saved privately" }
+            assertArrayEquals(bytes, ParcelFileDescriptor.AutoCloseInputStream(pinned).use { it.readBytes() })
+        }
+    }
+
+    @Test
+    fun overlappingWritesToDifferentGalleryCoversSaveBothFinalFiles() {
+        val store = OfflineCovers.get(appContext)
+        assumeTrue(store.root == null)
+        val library = docFromRoot("books")
+        val one = docFromRoot("books", "one", ".thumb")
+        val two = docFromRoot("books", "two", ".thumb")
+        assertTrue(File(rootDir, "books/one").mkdirs())
+        assertTrue(File(rootDir, "books/two").mkdir())
+        val resolver = appContext.contentResolver
+        store.select(library)
+        try {
+            val first = "first cover".toByteArray()
+            val second = "second cover".toByteArray()
+            resolver.openOutputStream(docTreeUri(library, one))!!.use { writer ->
+                writer.write(first)
+                resolver.openOutputStream(docTreeUri(library, two))!!.use { it.write(second) }
+            }
+            assertPrivatelySavedCover(store, one, first)
+            assertPrivatelySavedCover(store, two, second)
+            assertEquals(2, store.count)
+        } finally {
+            store.select(null)
+        }
+    }
+
+    @Test
+    fun automaticCoverSavingSkipsHiddenNestedOutsideAndOversizedCovers() {
+        val store = OfflineCovers.get(appContext)
+        assumeTrue(store.root == null)
+        val library = docFromRoot("books")
+        val resolver = appContext.contentResolver
+        val sources = listOf("books/.hidden", "books/one/nested", "elsewhere/one", "books/large")
+        for (path in sources) assertTrue(File(rootDir, path).mkdirs())
+        assertTrue(File(rootDir, "books/visible").mkdir())
+        store.select(library)
+        try {
+            for (path in sources) {
+                val file = docFromRoot(*path.split('/').toTypedArray(), ".thumb")
+                val bytes = if (path == "books/large") ByteArray(OfflineCovers.MAX_BYTES + 1) else byteArrayOf(1)
+                resolver.openOutputStream(docUri(file))!!.use { it.write(bytes) }
+                retryTimeout(10_000) { assertEquals(bytes.size.toLong(), File(rootDir, "$path/.thumb").length()) }
+            }
+            val visible = docFromRoot("books", "visible", ".thumb")
+            val bytes = byteArrayOf(2)
+            resolver.openOutputStream(docTreeUri(library, visible))!!.use { it.write(bytes) }
+            assertPrivatelySavedCover(store, visible, bytes)
+            assertEquals(1, store.count)
+        } finally {
+            store.select(null)
+        }
+    }
+
+    @Test
     fun changesToCoversAndAlbumNamesInvalidateOnlyTheAffectedSnapshots() {
         val store = OfflineCovers.get(appContext)
         assumeTrue(store.root == null)
@@ -382,6 +482,62 @@ class RcloneProviderTest {
         RcloneRpc.setRemoteConfig(remote, RcloneRpc.RemoteConfig(prefetchWithStockWrites = false))
         assertEquals("false", RcloneRpc.remoteConfigsRaw.getValue(remote)[key])
         assertEquals(false, RcloneRpc.remoteConfigs.getValue(remote).prefetchWithStockWrites)
+    }
+
+    @Test
+    fun cryptOnDriveAllowsStockPrefetchAndOfflineCoversWithoutManagedWrites() {
+        val rawDrive = "$remote-raw-drive"
+        val cryptRemote = "$remote-crypt-drive"
+        try {
+            RemoteDocuments.change(needsIdle = false) {
+                val driveRes = Rcbridge.rbRpcCall(
+                    "config/create",
+                    JSONObject()
+                        .put("name", rawDrive)
+                        .put("type", "drive")
+                        .put("parameters", JSONObject())
+                        .put("opt", JSONObject().put("nonInteractive", true).put("obscure", true))
+                        .toString(),
+                )
+                assertEquals(200L, driveRes.status)
+                val cryptRes = Rcbridge.rbRpcCall(
+                    "config/create",
+                    JSONObject()
+                        .put("name", cryptRemote)
+                        .put("type", "crypt")
+                        .put(
+                            "parameters",
+                            JSONObject()
+                                .put("remote", "$rawDrive:Vault")
+                                .put("password", "test-password"),
+                        )
+                        .put("opt", JSONObject().put("nonInteractive", true).put("obscure", true))
+                        .toString(),
+                )
+                assertEquals(200L, cryptRes.status)
+            }
+
+            val publicCryptRoot = listedRootId(cryptRemote)
+            val initialConfig = RcloneRpc.remoteConfigs[cryptRemote]
+            assertNotNull(initialConfig)
+            assertTrue(initialConfig!!.isCryptOnDrive)
+            assertFalse(initialConfig.isDirectDrive)
+            assertTrue(initialConfig.supportsDriveReadFeatures)
+            assertFalse(initialConfig.allowsImagePrefetch)
+            assertTrue(DriveCoverSource.supports("${publicCryptRoot}Downloads"))
+
+            RcloneRpc.setRemoteConfig(cryptRemote, RcloneRpc.RemoteConfig(prefetchWithStockWrites = true))
+            assertTrue(RcloneRpc.remoteConfigs[cryptRemote]?.allowsImagePrefetch == true)
+
+            RcloneRpc.setRemoteConfig(
+                cryptRemote,
+                RcloneRpc.RemoteConfig(vfsOptions = mapOf("vfs_cache_mode" to "writes")),
+            )
+            assertFalse(RcloneRpc.remoteConfigs[cryptRemote]?.allowsImagePrefetch == true)
+        } finally {
+            if (cryptRemote in RcloneRpc.remoteNames) retryTimeout(10_000) { RcloneRpc.deleteRemote(cryptRemote) }
+            if (rawDrive in RcloneRpc.remoteNames) retryTimeout(10_000) { RcloneRpc.deleteRemote(rawDrive) }
+        }
     }
 
     @Test
@@ -553,6 +709,9 @@ class RcloneProviderTest {
         assertTrue(isChild(docUriFromRoot("dir"), docUriFromRoot("dir", "nested", "child")))
         assertTrue(isChild(docUriFromRoot(), docUriFromRoot()))
         assertTrue(isChild(docUriFromRoot("dir"), docUriFromRoot("dir")))
+        val libraryWithColon = docUri("${rootDoc}books:")
+        assertTrue(isChild(libraryWithColon, docUri("${rootDoc}books:/new gallery/.thumb")))
+        assertFalse(isChild(libraryWithColon, docUri("${rootDoc}books:other/.thumb")))
 
         // Some apps, like X-plore, do their own URI manipulation instead of working with URIs
         // returned by queryChildDocuments(). In particular, they might add trailing slashes.

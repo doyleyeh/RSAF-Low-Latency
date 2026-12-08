@@ -63,6 +63,7 @@ var (
 	namespace     sync.RWMutex
 	handlesMu     sync.Mutex
 	handles       = map[string]int{}
+	writeHandles  = map[string]int{}
 	applied       = map[string]mountedPerformance{}
 	specMu        sync.RWMutex
 	performance   = performanceSpec{2 << 30, 72 * 3600, 512 << 20, 1 << 20, 5, 2, 60, 120, 60, 3}
@@ -82,10 +83,18 @@ func recordOpen(doc string, delta int) {
 		delete(handles, doc)
 	}
 }
-func hasHandle(remote, path string) bool {
+func recordWriteOpen(doc string, delta int) {
 	handlesMu.Lock()
 	defer handlesMu.Unlock()
-	for doc := range handles {
+	writeHandles[doc] += delta
+	if writeHandles[doc] <= 0 {
+		delete(writeHandles, doc)
+	}
+}
+func hasHandleIn(table map[string]int, remote, path string) bool {
+	handlesMu.Lock()
+	defer handlesMu.Unlock()
+	for doc := range table {
 		r, p, err := fspath.SplitFs(doc)
 		if err != nil {
 			continue
@@ -96,19 +105,87 @@ func hasHandle(remote, path string) bool {
 	}
 	return false
 }
+func hasHandle(remote, path string) bool {
+	return hasHandleIn(handles, remote, path)
+}
+func hasWriteHandle(remote, path string) bool {
+	return hasHandleIn(writeHandles, remote, path)
+}
+
+const maxBackingDepth = 8
+
+// resolveDriveBacking classifies a configured section as "direct" (drive),
+// "crypt_drive" (crypt wrapping a drive within maxBackingDepth crypt/alias hops),
+// or "" otherwise.
+func resolveDriveBacking(sectionName string) string {
+	if sectionName == "" || strings.HasPrefix(sectionName, ":") {
+		return ""
+	}
+	cfg := config.Data()
+	t, _ := cfg.GetValue(sectionName, "type")
+	if t == "drive" {
+		return "direct"
+	}
+	if t != "crypt" {
+		return ""
+	}
+	visited := map[string]bool{sectionName: true}
+	current := sectionName
+	for depth := 0; depth < maxBackingDepth; depth++ {
+		upstream, _ := cfg.GetValue(current, "remote")
+		parsed, err := fspath.Parse(upstream)
+		if err != nil || parsed.Name == "" || strings.HasPrefix(parsed.Name, ":") {
+			return ""
+		}
+		if visited[parsed.Name] {
+			return ""
+		}
+		visited[parsed.Name] = true
+		upType, _ := cfg.GetValue(parsed.Name, "type")
+		switch upType {
+		case "drive":
+			return "crypt_drive"
+		case "crypt", "alias":
+			current = parsed.Name
+		default:
+			return ""
+		}
+	}
+	return ""
+}
+
+// RbRemoteDriveBacking returns "direct", "crypt_drive", or "" for the given
+// section name ("Name") or remote path ("Name:").
+func RbRemoteDriveBacking(remote string) string {
+	namespace.RLock()
+	defer namespace.RUnlock()
+	if remote == "" {
+		return ""
+	}
+	if !strings.ContainsRune(remote, ':') {
+		remote += ":"
+	}
+	parsed, err := fspath.Parse(remote)
+	if err != nil {
+		return ""
+	}
+	return resolveDriveBacking(parsed.Name)
+}
 
 func driveModeFor(remote string) driveMode {
 	section, err := fspath.Parse(remote)
 	if err != nil {
 		return stockDrive
 	}
-	t, _ := config.Data().GetValue(section.Name, "type")
-	if t != "drive" {
+	backing := resolveDriveBacking(section.Name)
+	if backing == "" {
 		return stockDrive
 	}
-	disabled, _ := config.Data().GetValue(section.Name, "rsaf:performance_disabled")
-	if !strings.EqualFold(disabled, "true") {
-		return managedDrive
+	if backing == "direct" {
+		disabled, _ := config.Data().GetValue(section.Name, "rsaf:performance_disabled")
+		if !strings.EqualFold(disabled, "true") {
+			return managedDrive
+		}
 	}
 	prefetch, _ := config.Data().GetValue(section.Name, "rsaf:prefetch_with_stock_writes")
 	if strings.EqualFold(prefetch, "true") {

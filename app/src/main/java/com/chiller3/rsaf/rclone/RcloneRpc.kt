@@ -96,8 +96,8 @@ object RcloneRpc {
 
     /** All rclone remotes, along with their configurations. */
     val remoteConfigs: Map<String, RemoteConfig>
-        get() = remoteConfigsRaw.mapValues {
-            RemoteConfig(it.value)
+        get() = remoteConfigsRaw.mapValues { (name, config) ->
+            RemoteConfig(config, Rcbridge.rbRemoteDriveBacking("$name:"))
         }
 
     /**
@@ -536,8 +536,12 @@ object RcloneRpc {
         val performanceDisabled: Boolean? = null,
         val vfsOptions: Map<String, String>? = null,
         val prefetchWithStockWrites: Boolean? = null,
+        val driveBacking: String = if (type == "drive") "direct" else "",
     ) {
-        constructor(config: Map<String, String>) : this(
+        constructor(
+            config: Map<String, String>,
+            driveBacking: String = if (config["type"] == "drive") "direct" else "",
+        ) : this(
             type = config["type"],
             hardBlocked = config[CUSTOM_OPT_HARD_BLOCKED]?.toBooleanStrictOrNull(),
             softBlocked = config[CUSTOM_OPT_SOFT_BLOCKED]?.toBooleanStrictOrNull(),
@@ -551,6 +555,7 @@ object RcloneRpc {
                 .filter { it.key.startsWith(CUSTOM_OPT_VFS_OPTIONS_PREFIX) }
                 .associate { it.key.substring(CUSTOM_OPT_VFS_OPTIONS_PREFIX.length) to it.value }
                 .takeIf { it.isNotEmpty() },
+            driveBacking = driveBacking,
         )
 
         fun toMap(): Map<String, String> = buildMap {
@@ -588,11 +593,19 @@ object RcloneRpc {
             get() = reportUsage ?: DEFAULT_REPORT_USAGE
         val vfsOptionsOrDefault: Map<String, String>
             get() = vfsOptions ?: emptyMap()
+        val isDirectDrive: Boolean
+            get() = driveBacking == "direct" && (type == null || type == "drive")
+        val isCryptOnDrive: Boolean
+            get() = driveBacking == "crypt_drive" && (type == null || type == "crypt")
+        val supportsDriveReadFeatures: Boolean
+            get() = isDirectDrive || isCryptOnDrive
         val allowsFullReadCache: Boolean
             get() = vfsOptions?.get("vfs_cache_mode")?.equals("full", ignoreCase = true) ?: true
         val allowsImagePrefetch: Boolean
-            get() = type == "drive" && allowsFullReadCache &&
-                    (performanceDisabled != true || prefetchWithStockWrites == true)
+            get() = allowsFullReadCache && (
+                (isDirectDrive && (performanceDisabled != true || prefetchWithStockWrites == true)) ||
+                    (isCryptOnDrive && prefetchWithStockWrites == true)
+                )
     }
 
     fun setRemoteConfig(remote: String, config: RemoteConfig) = PerformanceController.providerLock.write {

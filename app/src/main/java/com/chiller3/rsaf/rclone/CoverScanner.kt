@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 package com.chiller3.rsaf.rclone
 
+import android.os.SystemClock
 import android.system.ErrnoException
 import android.system.OsConstants
 import com.chiller3.rsaf.AppLock
@@ -11,6 +12,9 @@ import com.chiller3.rsaf.extension.toException
 import java.io.IOException
 import java.security.MessageDigest
 import kotlin.concurrent.read
+
+internal enum class SyncBatchOutcome { COMPLETED, CONTINUE, RETRY_LATER }
+internal const val DEFAULT_SYNC_BATCH_BUDGET_MS = 360_000L
 
 internal data class CoverSyncStatus(
     val running: Boolean = false, val processed: Int = 0, val total: Int = 0, val errors: Int = 0,
@@ -31,7 +35,7 @@ internal object DriveCoverSource : CoverSource {
     private fun nativeId(id: String): String {
         val doc = RemoteDocuments.toNative(id)
         val config = RcloneRpc.remoteConfigs[doc.substringBefore(':')]
-        if (config?.type != "drive" || config.hardBlockedOrDefault ||
+        if (config?.supportsDriveReadFeatures != true || config.hardBlockedOrDefault ||
             config.softBlockedOrDefault && AppLock.isLocked) {
             throw SecurityException("Gallery library is unavailable")
         }
@@ -56,7 +60,7 @@ internal object DriveCoverSource : CoverSource {
         val directory = Rcbridge.rbDocStat(doc, error)?.publicCoverStat()
             ?: throw error.toException("stat library")
         val entries = Rcbridge.rbDocListDir(doc, error) ?: throw error.toException("list library")
-        val prefix = if (root.endsWith(':')) root else "$root/"
+        val prefix = documentChildPrefix(root)
         val albums = buildList {
             for (i in 0 until entries.size()) {
                 val entry = entries.get(i)
@@ -83,30 +87,34 @@ internal object DriveCoverSource : CoverSource {
     }
 
     override fun read(cover: CoverStat, check: () -> Unit): ByteArray = PerformanceController.providerLock.read {
-        val doc = nativeId(cover.doc)
-        val error = RbError()
-        val file = Rcbridge.rbDocOpen(doc, OsConstants.O_RDONLY.toLong(), 0L, error)
-            ?: throw error.toException("open gallery cover")
-        try {
-            file.markSpeculative()
-            if (cover.size !in 1..OfflineCovers.MAX_BYTES.toLong() || file.getSize(error) != cover.size)
-                throw IOException("Cover size changed")
-            val bytes = ByteArray(cover.size.toInt())
-            val buffer = ByteArray(minOf(bytes.size, 64 * 1024))
-            var offset = 0
-            while (offset < bytes.size) {
-                check()
-                val wanted = minOf(buffer.size, bytes.size - offset)
-                val n = file.readAt(buffer, wanted.toLong(), offset.toLong(), error).toInt()
-                if (n !in 1..wanted) throw IOException("Incomplete gallery cover")
-                buffer.copyInto(bytes, offset, 0, n)
-                offset += n
-            }
-            if (Rcbridge.rbDocStat(doc, error)?.publicCoverStat() != cover)
-                throw IOException("Cover changed during sync")
-            bytes
-        } finally { file.close(error) }
+        readCoverFromVfs(nativeId(cover.doc), cover, check)
     }
+}
+
+/** Read exactly one cover from its current VFS binding. Caller holds the provider read lock. */
+internal fun readCoverFromVfs(doc: String, cover: CoverStat, check: () -> Unit): ByteArray {
+    val error = RbError()
+    val file = Rcbridge.rbDocOpen(doc, OsConstants.O_RDONLY.toLong(), 0L, error)
+        ?: throw error.toException("open gallery cover")
+    try {
+        file.markSpeculative()
+        if (cover.size !in 1..OfflineCovers.MAX_BYTES.toLong() || file.getSize(error) != cover.size)
+            throw IOException("Cover size changed")
+        val bytes = ByteArray(cover.size.toInt())
+        val buffer = ByteArray(minOf(bytes.size, 64 * 1024))
+        var offset = 0
+        while (offset < bytes.size) {
+            check()
+            val wanted = minOf(buffer.size, bytes.size - offset)
+            val n = file.readAt(buffer, wanted.toLong(), offset.toLong(), error).toInt()
+            if (n !in 1..wanted) throw IOException("Incomplete gallery cover")
+            buffer.copyInto(bytes, offset, 0, n)
+            offset += n
+        }
+        if (Rcbridge.rbDocStat(doc, error)?.publicCoverStat() != cover)
+            throw IOException("Cover changed during sync")
+        return bytes
+    } finally { file.close(error) }
 }
 
 private class LibraryChanged : IOException()
@@ -115,8 +123,11 @@ private class LibraryChanged : IOException()
 internal fun syncCoverLibrary(
     store: OfflineCovers, root: String, source: CoverSource, resume: CoverCursor,
     checkpoint: (CoverCursor) -> Unit, report: (CoverSyncStatus) -> Unit, check: () -> Unit,
-): Boolean {
-    val token = store.beginScan(root) ?: return true
+    batchBudgetMs: Long = DEFAULT_SYNC_BATCH_BUDGET_MS,
+    nowMillis: () -> Long = SystemClock::elapsedRealtime,
+): SyncBatchOutcome {
+    val startedAt = nowMillis()
+    val token = store.beginScan(root) ?: return SyncBatchOutcome.RETRY_LATER
     fun active() {
         check()
         if (!store.isCurrent(token)) throw LibraryChanged()
@@ -143,6 +154,11 @@ internal fun syncCoverLibrary(
         report(CoverSyncStatus(true, start.next, albums.size, errors))
         for (index in start.next until albums.size) {
             active()
+            if (index > start.next && nowMillis() - startedAt >= batchBudgetMs) {
+                checkpoint(CoverCursor(listing, index, errors))
+                report(CoverSyncStatus(true, index, albums.size, errors))
+                return SyncBatchOutcome.CONTINUE
+            }
             val album = albums[index]
             try {
                 val cover = source.cover(album)
@@ -159,7 +175,7 @@ internal fun syncCoverLibrary(
             catch (_: CoverSpaceException) {
                 checkpoint(CoverCursor(listing, index, errors))
                 report(CoverSyncStatus(true, index, albums.size, errors + 1))
-                return true
+                return SyncBatchOutcome.RETRY_LATER
             }
             catch (_: IOException) { errors++ }
             catch (_: ErrnoException) { errors++ }
@@ -171,9 +187,9 @@ internal fun syncCoverLibrary(
         store.finish(token, albums.mapTo(HashSet()) { it.doc })
         active()
         checkpoint(CoverCursor())
-        return errors > 0
+        return if (errors > 0) SyncBatchOutcome.RETRY_LATER else SyncBatchOutcome.COMPLETED
     } catch (_: LibraryChanged) {
         checkpoint(CoverCursor())
-        return true
+        return SyncBatchOutcome.RETRY_LATER
     }
 }

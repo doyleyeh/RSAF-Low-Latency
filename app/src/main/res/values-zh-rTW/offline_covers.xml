@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-only -->
 <resources>
     <string name="offline_covers_title">EhViewer 離線封面</string>
-    <string name="offline_covers_hint">選擇 Drive 上存放已下載漫畫的資料夾。RSAF 會把各本已有的 .thumb 封面保存在手機私有空間供 EhViewer 讀取，並每天在非計量網路上檢查更新。</string>
+    <string name="offline_covers_hint">選擇 Drive 上存放已下載漫畫的資料夾。EhViewer 寫完一本的 .thumb 後，RSAF 就會將該封面存到手機私有空間。每日的非計量網路掃描會補收其他封面。</string>
     <string name="offline_covers_select">選擇下載資料夾</string>
     <string name="offline_covers_saved">%1$s · 手機已保存 %2$d 張封面</string>
     <string name="offline_covers_progress">正在檢查圖庫 · %1$d / %2$d</string>
@@ -11,6 +11,26 @@
     <string name="offline_covers_refresh">立即更新封面</string>
     <string name="offline_covers_remove">移除已保存的封面</string>
     <string name="offline_covers_remove_hint">停止更新這個資料夾，並移除手機上的離線封面副本。圖庫會保留在 Drive。</string>
-    <string name="offline_covers_wrong_folder">請選擇 RSAF 的 Google Drive 連線裡，存放 EhViewer 已下載漫畫的資料夾。</string>
+    <string name="offline_covers_wrong_folder">請選擇 RSAF 的 Google Drive 或加密 Drive（crypt）連線裡，存放 EhViewer 已下載漫畫的資料夾。</string>
     <string name="offline_covers_unavailable">無法存取已保存的封面。</string>
+    <string name="media_thumbnails_title">媒體縮圖快取與預熱</string>
+    <string name="media_thumbnails_hint">RSAF 會將已產生的圖片與影片縮圖存放在私有空間。您也可以新增一個或多個 Google Drive 或加密 Drive（crypt）媒體資料夾，只預熱想瀏覽的資料夾而不占用 VFS 快取。</string>
+    <string name="media_thumbnails_cache_stats">已快取 %1$d 張縮圖 · 已使用 %2$s / 上限 %3$d MiB</string>
+    <string name="media_thumbnails_cache_limit_label">縮圖快取上限（MiB）</string>
+    <string name="media_thumbnails_cache_limit_apply">套用上限</string>
+    <string name="media_thumbnails_cache_limit_applied">已更新縮圖快取上限。</string>
+    <string name="media_thumbnails_clear_cache">清除縮圖快取</string>
+    <string name="media_thumbnails_select_folder">選擇媒體資料夾</string>
+    <string name="media_thumbnails_add_folder">新增媒體資料夾</string>
+    <string name="media_thumbnails_folder_exists">此資料夾已在預熱清單中。</string>
+    <string name="media_thumbnails_folder_remove">移除 · %1$s</string>
+    <string name="media_thumbnails_progress">正在預熱縮圖 · %1$d / %2$d</string>
+    <string name="media_thumbnails_pending">等待預熱</string>
+    <string name="media_thumbnails_cache_full">已達縮圖快取上限，預熱已停止以保留既有縮圖。</string>
+    <string name="media_thumbnails_errors">已略過 %1$d 個無法預熱的項目。</string>
+    <string name="media_thumbnails_prewarm_now">立即預熱縮圖</string>
+    <string name="media_thumbnails_remove_folder">移除預熱資料夾</string>
+    <string name="media_thumbnails_remove_hint">停止 %1$s 的背景縮圖預熱。已快取的縮圖會保留到手動清除為止，您的檔案會保留在 Drive。</string>
+    <string name="media_thumbnails_wrong_folder">請選擇 RSAF 中已啟用縮圖的 Google Drive 或加密 Drive（crypt）連線裡的資料夾。</string>
+    <string name="media_thumbnails_unavailable">無法存取媒體縮圖設定。</string>
 </resources>

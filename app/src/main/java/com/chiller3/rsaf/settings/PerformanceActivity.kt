@@ -52,6 +52,7 @@ import com.chiller3.rsaf.extension.toException
 import com.chiller3.rsaf.R
 import com.chiller3.rsaf.binding.rcbridge.Rcbridge
 import com.chiller3.rsaf.rclone.CoverSyncJob
+import com.chiller3.rsaf.rclone.DirectMediaThumbnailSource
 import com.chiller3.rsaf.rclone.DriveCoverSource
 import com.chiller3.rsaf.rclone.OfflineCovers
 import com.chiller3.rsaf.rclone.PerformanceController
@@ -60,6 +61,10 @@ import com.chiller3.rsaf.rclone.PerformanceOptions
 import com.chiller3.rsaf.rclone.PerformanceProfile
 import com.chiller3.rsaf.rclone.RemoteDocuments
 import com.chiller3.rsaf.rclone.ReaderBackupFolders
+import com.chiller3.rsaf.rclone.ThumbnailCache
+import com.chiller3.rsaf.rclone.ThumbnailPrewarmJob
+import com.chiller3.rsaf.rclone.ThumbnailPrewarmStatus
+import com.chiller3.rsaf.rclone.ThumbnailPrewarmStore
 import com.chiller3.rsaf.ui.AppScreen
 import com.chiller3.rsaf.ui.theme.AppTheme
 import kotlinx.coroutines.CancellationException
@@ -356,6 +361,7 @@ private fun PerformanceScreen(onBack: () -> Unit) {
                 Text(stringResource(R.string.performance_clear))
             }
             OfflineCoverSettings()
+            MediaThumbnailSettings()
             OutlinedButton(onClick = ::listRecoveryFiles, enabled = !busy && saved.paused) {
                 Text(stringResource(R.string.performance_recovery))
             }
@@ -517,5 +523,234 @@ private fun OfflineCoverSettings() {
                 }
             }) { Text(stringResource(R.string.offline_covers_remove)) } },
             dismissButton = { TextButton(onClick = { remove = false }) { Text(stringResource(android.R.string.cancel)) } })
+    }
+}
+
+private data class MediaThumbnailUiState(
+    val stats: ThumbnailCache.Stats = ThumbnailCache.Stats(0, 0L, ThumbnailCache.DEFAULT_MAX_BYTES),
+    val configuredMaxMiB: Int = ThumbnailCache.DEFAULT_MAX_MIB,
+    val roots: List<Pair<String, String>> = emptyList(),
+    val pending: Boolean = false,
+    val lastStatus: ThumbnailPrewarmStatus = ThumbnailPrewarmStatus(),
+)
+
+@Composable
+private fun MediaThumbnailSettings() {
+    val context = LocalContext.current
+    val resources = LocalResources.current
+    val owner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
+    val status by ThumbnailPrewarmJob.status.collectAsState()
+    var uiState by remember { mutableStateOf(MediaThumbnailUiState()) }
+    var limitInput by rememberSaveable { mutableStateOf(ThumbnailCache.configuredMaxMiB(context).toString()) }
+    var loaded by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var removeTarget by rememberSaveable { mutableStateOf<String?>(null) }
+    var message by remember { mutableStateOf<String?>(null) }
+
+    suspend fun reload() {
+        val state = withContext(Dispatchers.IO) {
+            val maxMiB = ThumbnailCache.configuredMaxMiB(context)
+            val stats = ThumbnailCache.existing(context)?.stats()
+                ?: ThumbnailCache.Stats(0, 0L, maxMiB.toLong() * 1024L * 1024L)
+            val roots = ThumbnailPrewarmStore.selectedRoots(context).map { id ->
+                val label = runCatching { RemoteDocuments.toNative(id) }.getOrNull()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: id.substringAfter(':').ifEmpty { id.substringBefore(':') }
+                id to label
+            }
+            MediaThumbnailUiState(
+                stats = stats,
+                configuredMaxMiB = maxMiB,
+                roots = roots,
+                pending = ThumbnailPrewarmJob.pending(context),
+                lastStatus = ThumbnailPrewarmStore.readLastStatus(context),
+            )
+        }
+        val previousMaxMiB = uiState.configuredMaxMiB
+        uiState = state
+        if (!loaded || (limitInput == previousMaxMiB.toString() && state.configuredMaxMiB != previousMaxMiB)) {
+            limitInput = state.configuredMaxMiB.toString()
+        }
+        loaded = true
+    }
+
+    LaunchedEffect(owner) {
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                try {
+                    reload()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    loaded = false
+                    message = resources.getString(R.string.media_thumbnails_unavailable)
+                }
+                delay(2_000)
+            }
+        }
+    }
+
+    fun change(successMessage: String? = null, action: () -> Unit) {
+        if (busy) return
+        busy = true
+        message = null
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { action() }
+                reload()
+                if (successMessage != null) {
+                    message = successMessage
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                message = e.localizedMessage ?: resources.getString(R.string.media_thumbnails_unavailable)
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
+        if (tree != null) change {
+            require(tree.authority == BuildConfig.DOCUMENTS_AUTHORITY && DocumentsContract.isTreeUri(tree)) {
+                resources.getString(R.string.media_thumbnails_wrong_folder)
+            }
+            val id = DocumentsContract.getTreeDocumentId(tree)
+            require(DirectMediaThumbnailSource.supports(id)) {
+                resources.getString(R.string.media_thumbnails_wrong_folder)
+            }
+            if (!ThumbnailPrewarmStore.addRoot(context, id)) {
+                throw IllegalArgumentException(resources.getString(R.string.media_thumbnails_folder_exists))
+            }
+            ThumbnailPrewarmJob.resetStatus()
+            ThumbnailPrewarmJob.enqueue(context)
+        }
+    }
+
+    val parsedLimitMiB = limitInput.toIntOrNull()
+        ?.takeIf { it in ThumbnailCache.MIN_MAX_MIB..ThumbnailCache.MAX_MAX_MIB }
+    val limitValid = parsedLimitMiB != null
+
+    Text(stringResource(R.string.media_thumbnails_title), style = MaterialTheme.typography.titleMedium)
+    Text(stringResource(R.string.media_thumbnails_hint))
+    Text(
+        stringResource(
+            R.string.media_thumbnails_cache_stats,
+            uiState.stats.count,
+            Formatter.formatShortFileSize(context, uiState.stats.bytes),
+            uiState.configuredMaxMiB,
+        ),
+    )
+    OutlinedTextField(
+        value = limitInput,
+        onValueChange = { limitInput = it },
+        modifier = Modifier.fillMaxWidth(),
+        label = { Text(stringResource(R.string.media_thumbnails_cache_limit_label)) },
+        supportingText = if (limitValid) null else {
+            { Text("${ThumbnailCache.MIN_MAX_MIB}–${ThumbnailCache.MAX_MAX_MIB}") }
+        },
+        singleLine = true,
+        enabled = loaded && !busy && !status.running,
+        isError = !limitValid,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(
+            enabled = loaded && !busy && !status.running &&
+                parsedLimitMiB != null && parsedLimitMiB != uiState.configuredMaxMiB,
+            onClick = {
+                val targetMiB = parsedLimitMiB ?: return@Button
+                change(successMessage = resources.getString(R.string.media_thumbnails_cache_limit_applied)) {
+                    ThumbnailCache.setConfiguredMaxMiB(context, targetMiB)
+                    val last = ThumbnailPrewarmStore.readLastStatus(context)
+                    if (last.cacheFull) {
+                        val currentBytes = ThumbnailCache.existing(context)?.stats()?.bytes ?: 0L
+                        if (currentBytes < targetMiB.toLong() * 1024L * 1024L) {
+                            ThumbnailPrewarmStore.writeLastStatus(context, last.copy(cacheFull = false))
+                            ThumbnailPrewarmJob.resetStatus()
+                        }
+                    }
+                }
+            },
+        ) {
+            Text(stringResource(R.string.media_thumbnails_cache_limit_apply))
+        }
+        OutlinedButton(
+            enabled = loaded && !busy && !status.running && (uiState.stats.count > 0 || uiState.stats.bytes > 0L),
+            onClick = {
+                change {
+                    ThumbnailCache.existing(context)?.clear()
+                    ThumbnailPrewarmStore.clearProgress(context)
+                    ThumbnailPrewarmJob.resetStatus()
+                }
+            },
+        ) {
+            Text(stringResource(R.string.media_thumbnails_clear_cache))
+        }
+    }
+
+    if (uiState.roots.isEmpty()) {
+        OutlinedButton(enabled = loaded && !busy, onClick = { pick.launch(null) }) {
+            Text(stringResource(R.string.media_thumbnails_select_folder))
+        }
+    } else {
+        val effectiveStatus = if (status.running || status.total > 0 || status.errors > 0 || status.cacheFull) {
+            status
+        } else {
+            uiState.lastStatus
+        }
+        for ((id, label) in uiState.roots) {
+            TextButton(enabled = !busy, onClick = { removeTarget = id }) {
+                Text(stringResource(R.string.media_thumbnails_folder_remove, label))
+            }
+        }
+        if (status.running) {
+            Text(stringResource(R.string.media_thumbnails_progress, status.processed, status.total))
+        } else if (uiState.pending) {
+            Text(stringResource(R.string.media_thumbnails_pending))
+        }
+        if (effectiveStatus.cacheFull) {
+            Text(stringResource(R.string.media_thumbnails_cache_full))
+        }
+        if (effectiveStatus.errors > 0) {
+            Text(stringResource(R.string.media_thumbnails_errors, effectiveStatus.errors))
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                enabled = loaded && !busy,
+                onClick = { pick.launch(null) },
+            ) {
+                Text(stringResource(R.string.media_thumbnails_add_folder))
+            }
+            OutlinedButton(
+                enabled = !busy && !status.running,
+                onClick = { change { ThumbnailPrewarmJob.enqueue(context) } },
+            ) {
+                Text(stringResource(R.string.media_thumbnails_prewarm_now))
+            }
+        }
+    }
+    message?.let { Text(it) }
+    val pendingRemove = removeTarget
+    val pendingRemoveLabel = uiState.roots.firstOrNull { it.first == pendingRemove }?.second
+    if (pendingRemove != null && pendingRemoveLabel != null) {
+        AlertDialog(
+            onDismissRequest = { removeTarget = null },
+            title = { Text(stringResource(R.string.media_thumbnails_remove_folder)) },
+            text = { Text(stringResource(R.string.media_thumbnails_remove_hint, pendingRemoveLabel)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    removeTarget = null
+                    change {
+                        ThumbnailPrewarmJob.removeRoot(context, pendingRemove)
+                    }
+                }) { Text(stringResource(R.string.media_thumbnails_remove_folder)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { removeTarget = null }) { Text(stringResource(android.R.string.cancel)) }
+            },
+        )
     }
 }

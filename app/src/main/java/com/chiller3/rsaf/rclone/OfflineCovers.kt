@@ -17,6 +17,13 @@ import java.util.concurrent.TimeUnit
 internal data class CoverStat(val doc: String, val name: String, val size: Long, val mode: Long, val modTime: Long)
 internal class CoverSpaceException : IOException("Insufficient free storage for covers")
 
+internal enum class CoverWriteResult { UNCHANGED, WRITTEN, FAILED }
+
+internal fun interface CoverWrite : Closeable {
+    fun finish(result: CoverWriteResult): OfflineCovers.Capture?
+    override fun close() { finish(CoverWriteResult.UNCHANGED)?.close() }
+}
+
 /** Private snapshots of ordinary gallery covers, keyed by identity-bound public document IDs. */
 internal class OfflineCovers(directory: File, private val minimumFree: () -> Long) : Closeable {
     companion object {
@@ -43,8 +50,7 @@ internal class OfflineCovers(directory: File, private val minimumFree: () -> Lon
             PerformanceController.options.value(PerformanceField.FREE) * PerformanceField.FREE.multiplier
         }.also { instance = it }
 
-        private fun childPrefix(id: String) = if (id.endsWith(':')) id else "$id/"
-        private fun within(id: String, parent: String) = id == parent || id.startsWith(childPrefix(parent))
+        private fun within(id: String, parent: String) = id == parent || id.startsWith(documentChildPrefix(parent))
         private fun validId(id: String): Boolean {
             val colon = id.indexOf(':')
             if (colon <= 0 || '/' in id.take(colon) || '\u0000' in id) return false
@@ -56,7 +62,13 @@ internal class OfflineCovers(directory: File, private val minimumFree: () -> Lon
     private val payloads = File(directory, "images")
     private val db: SQLiteDatabase
     private var generation = 0L
-    private val writers = mutableMapOf<String, Int>()
+    private class OpenWrites(val candidate: Capture?) {
+        var count = 0
+        var result = CoverWriteResult.UNCHANGED
+    }
+
+    private val writers = mutableMapOf<String, OpenWrites>()
+    private val captures = mutableMapOf<String, Capture>()
     private val preparing = mutableSetOf<String>()
     private var checkOrphansOnScan = true
 
@@ -115,6 +127,7 @@ internal class OfflineCovers(directory: File, private val minimumFree: () -> Lon
         } finally { db.endTransaction() }
         root = id
         generation++
+        captures.clear()
         removeOrphans()
     }
 
@@ -129,16 +142,23 @@ internal class OfflineCovers(directory: File, private val minimumFree: () -> Lon
 
     @Synchronized fun isCurrent(token: Long) = token == generation && root != null
 
-    @Synchronized fun putRoot(token: Long, directory: CoverStat): Boolean {
-        if (!isCurrent(token) || directory.doc != root || !OsConstants.S_ISDIR(directory.mode.toInt()) ||
-            writers.keys.any { within(directory.doc, it) }) return false
+    private fun eligibleRoot(directory: CoverStat) =
+        directory.doc == root && OsConstants.S_ISDIR(directory.mode.toInt()) &&
+            writers.keys.none { within(directory.doc, it) }
+
+    private fun writeRoot(directory: CoverStat) {
         db.execSQL("INSERT OR REPLACE INTO library_stat(root,name,size,mode,mtime) VALUES(?,?,?,?,?)",
             arrayOf<Any>(directory.doc, directory.name, directory.size, directory.mode, directory.modTime))
+    }
+
+    @Synchronized fun putRoot(token: Long, directory: CoverStat): Boolean {
+        if (!isCurrent(token) || !eligibleRoot(directory)) return false
+        writeRoot(directory)
         return true
     }
 
     private fun albumName(id: String): String? {
-        val prefix = childPrefix(root ?: return null)
+        val prefix = documentChildPrefix(root ?: return null)
         if (!id.startsWith(prefix)) return null
         return id.substring(prefix.length).takeIf {
             it.isNotEmpty() && '/' !in it && it != "." && it != ".." && '\u0000' !in it
@@ -180,14 +200,14 @@ internal class OfflineCovers(directory: File, private val minimumFree: () -> Lon
         }
     }
 
-    private fun eligible(token: Long, album: CoverStat, cover: CoverStat) =
-        isCurrent(token) && albumName(album.doc) == album.name && cover.name == ".thumb" &&
+    private fun eligible(album: CoverStat, cover: CoverStat) =
+        albumName(album.doc) == album.name && cover.name == ".thumb" &&
             cover.doc == "${album.doc}/.thumb" && OsConstants.S_ISDIR(album.mode.toInt()) &&
             OsConstants.S_ISREG(cover.mode.toInt()) && cover.size in 1..MAX_BYTES.toLong() &&
             writers.keys.none { within(cover.doc, it) }
 
     @Synchronized fun unchanged(token: Long, album: CoverStat, cover: CoverStat): Boolean {
-        if (!eligible(token, album, cover)) return false
+        if (!isCurrent(token) || !eligible(album, cover)) return false
         val item = row(album.doc) ?: return false
         val age = System.currentTimeMillis() - item.verified
         if (item.cover != cover || age !in 0 until TimeUnit.DAYS.toMillis(7) ||
@@ -203,9 +223,15 @@ internal class OfflineCovers(directory: File, private val minimumFree: () -> Lon
         if (payloads.usableSpace - bytes < minimumFree()) throw CoverSpaceException()
     }
 
-    fun put(token: Long, album: CoverStat, cover: CoverStat, bytes: ByteArray): Boolean {
+    fun put(token: Long, album: CoverStat, cover: CoverStat, bytes: ByteArray): Boolean =
+        putCover(null, album, cover, bytes) { isCurrent(token) }
+
+    private fun putCover(
+        directory: CoverStat?, album: CoverStat, cover: CoverStat, bytes: ByteArray, current: () -> Boolean,
+    ): Boolean {
+        fun canPublish() = current() && eligible(album, cover) && (directory == null || eligibleRoot(directory))
         val fresh = synchronized(this) {
-            if (!eligible(token, album, cover) || cover.size != bytes.size.toLong()) return false
+            if (!canPublish() || cover.size != bytes.size.toLong()) return false
             requireSpace(cover.size)
             File.createTempFile("cover-", null, payloads).also { preparing.add(it.name) }
         }
@@ -218,7 +244,7 @@ internal class OfflineCovers(directory: File, private val minimumFree: () -> Lon
             val dirFd = Os.open(payloads.path, OsConstants.O_RDONLY, 0)
             try { Os.fsync(dirFd) } finally { Os.close(dirFd) }
             synchronized(this) {
-                if (!eligible(token, album, cover)) return false
+                if (!canPublish()) return false
                 requireSpace(0)
                 val old = row(album.doc)
                 val values = ContentValues().apply {
@@ -232,8 +258,15 @@ internal class OfflineCovers(directory: File, private val minimumFree: () -> Lon
                     put("verified", System.currentTimeMillis())
                     put("payload", fresh.name)
                 }
-                db.replaceOrThrow("covers", null, values)
+                db.beginTransaction()
+                try {
+                    if (directory != null) writeRoot(directory)
+                    db.replaceOrThrow("covers", null, values)
+                    db.setTransactionSuccessful()
+                } finally { db.endTransaction() }
                 installed = true
+                // A full scan that listed albums before this write cannot prune the new gallery.
+                if (directory != null) generation++
                 if (old != null) File(payloads, old.payload).delete()
             }
             return true
@@ -269,6 +302,11 @@ internal class OfflineCovers(directory: File, private val minimumFree: () -> Lon
     }
 
     @Synchronized fun invalidate(id: String) {
+        captures.keys.removeAll { within(it, id) }
+        invalidateRows(id)
+    }
+
+    private fun invalidateRows(id: String) {
         val selected = root ?: return
         if (within(selected, id)) {
             generation++
@@ -288,21 +326,61 @@ internal class OfflineCovers(directory: File, private val minimumFree: () -> Lon
         }
     }
 
-    @Synchronized fun beginWrite(id: String): Closeable {
+    /** A capture is bound to one gallery and one selection lifetime, independent of other galleries. */
+    inner class Capture internal constructor(val root: String, val album: String, val cover: String) : Closeable {
+        fun isCurrent(): Boolean = synchronized(this@OfflineCovers) {
+            captures[cover] === this && writers.keys.none { within(cover, it) }
+        }
+
+        fun requireSpace(bytes: Long) = this@OfflineCovers.requireSpace(bytes)
+
+        fun publish(directory: CoverStat, album: CoverStat, cover: CoverStat, bytes: ByteArray): Boolean =
+            directory.doc == root && album.doc == this.album && cover.doc == this.cover &&
+                putCover(directory, album, cover, bytes, ::isCurrent)
+
+        override fun close() {
+            synchronized(this@OfflineCovers) { captures.remove(cover, this) }
+        }
+    }
+
+    @Synchronized fun beginWrite(id: String): CoverWrite {
         val selected = root
         if (!id.endsWith("/.thumb") && (selected == null || !within(selected, id) && albumName(id) == null)) {
-            return Closeable {}
+            return CoverWrite { null }
         }
-        invalidate(id)
-        writers[id] = (writers[id] ?: 0) + 1
-        return object : Closeable {
+        val group = writers.getOrPut(id) {
+            invalidate(id)
+            val album = id.substringBeforeLast('/')
+            val candidate = if (selected != null && id.endsWith("/.thumb") &&
+                albumName(album)?.startsWith('.') == false) {
+                Capture(selected, album, id).also { captures[id] = it }
+            } else null
+            OpenWrites(candidate)
+        }
+        group.count++
+        return object : CoverWrite {
             private var closed = false
-            override fun close() = synchronized(this@OfflineCovers) {
-                if (!closed) {
-                    closed = true
-                    val left = writers.getValue(id) - 1
-                    if (left == 0) writers.remove(id) else writers[id] = left
+            override fun finish(result: CoverWriteResult): Capture? = synchronized(this@OfflineCovers) {
+                if (closed) return@synchronized null
+                closed = true
+                // A write survives an unchanged close, but a failed descriptor vetoes the shared bytes.
+                if (group.result == CoverWriteResult.UNCHANGED || result == CoverWriteResult.FAILED) {
+                    group.result = result
+                }
+                if (--group.count != 0) return@synchronized null
+                writers.remove(id)
+                val candidate = group.candidate
+                if (group.result == CoverWriteResult.WRITTEN && candidate?.isCurrent() == true) {
+                    try {
+                        invalidateRows(id)
+                        candidate
+                    } catch (e: Exception) {
+                        candidate.close()
+                        throw e
+                    }
+                } else {
                     invalidate(id)
+                    null
                 }
             }
         }
@@ -311,6 +389,7 @@ internal class OfflineCovers(directory: File, private val minimumFree: () -> Lon
     @Synchronized override fun close() {
         root = null
         generation++
+        captures.clear()
         db.close()
     }
 }

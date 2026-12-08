@@ -21,6 +21,9 @@ import kotlin.concurrent.read
 
 internal data class ImagePage(val name: String, val doc: String, val size: Long? = null)
 
+private val imageExtensionRegex =
+    Regex("""\.(?:jpe?g|png|webp|gif|avif|heic|heif)$""", RegexOption.IGNORE_CASE)
+
 /** EhViewer's decoders can finish first reads in a different order from their requests. */
 internal class PageReadOrder {
     class Read(val name: String) {
@@ -42,19 +45,30 @@ internal class PageReadOrder {
 
 /** A single worker advances this cursor in order. Foreground reads can slide it past stale work. */
 internal class ImageWarmWindow {
-    private val numbered = Regex("""(.*?)([0-9]+)(\.(?:jpe?g|png|webp|gif|avif))""", RegexOption.IGNORE_CASE)
+    private val numbered =
+        Regex("""(.*?)([0-9]+)(\.(?:jpe?g|png|webp|gif|avif|heic|heif))""", RegexOption.IGNORE_CASE)
     private data class PageName(val prefix: String, val digits: String, val suffix: String) {
         val number = digits.toBigInteger()
         fun nameAt(index: BigInteger) = prefix + index.toString().padStart(digits.length, '0') + suffix
     }
     data class Candidate(val name: String, val number: BigInteger, val generation: Long, val listedPage: ImagePage?)
 
+    // Unlisted direct-open numbered mode state.
     private var previous: PageName? = null
     private var run = 0
     private var anchor: PageName? = null
-    private var listing: Map<String, ImagePage>? = null
     private var next = BigInteger.ZERO
     private var last = BigInteger.ZERO
+
+    // Listed directory-order mode state (forward or backward).
+    private var listing: List<ImagePage>? = null
+    private var indexByName: Map<String, Int> = emptyMap()
+    private var lastListedIndex: Int? = null
+    private var listedAnchor = -1
+    private var listedDir = 0
+    private var listedNext = -1
+    private var listedEnd = -1
+
     var generation = 0L
         private set
 
@@ -64,18 +78,43 @@ internal class ImageWarmWindow {
     }
 
     private fun cancelWindow() {
-        if (anchor != null) generation++
+        if (anchor != null || listedDir != 0) generation++
         anchor = null
-        listing = null
+        listedAnchor = -1
+        listedDir = 0
+        listedNext = -1
+        listedEnd = -1
     }
 
     fun clear() {
         cancelWindow()
         previous = null
         run = 0
+        listing = null
+        indexByName = emptyMap()
+        lastListedIndex = null
+    }
+
+    private fun listedInBounds(index: Int): Boolean {
+        val pages = listing ?: return false
+        return listedDir != 0 &&
+            index in pages.indices &&
+            (listedEnd - index) * listedDir >= 0
     }
 
     fun foreground(name: String) {
+        if (listedDir != 0) {
+            val idx = indexByName[name]
+            if (idx != null &&
+                (idx - listedAnchor) * listedDir > 0 &&
+                (listedEnd - idx) * listedDir >= 0) {
+                val after = idx + listedDir
+                listedNext = if (listedDir > 0) maxOf(listedNext, after) else minOf(listedNext, after)
+            } else {
+                cancelWindow()
+            }
+            return
+        }
         val current = anchor ?: return
         val page = parse(name)
         if (page != null && page.number > current.number && page.number <= last &&
@@ -86,8 +125,90 @@ internal class ImageWarmWindow {
         }
     }
 
-    fun observe(name: String, count: BigInteger, siblings: Map<String, ImagePage>? = null) {
-        val page = if (siblings == null || name in siblings) parse(name) else null
+    fun observe(name: String, count: BigInteger, siblings: List<ImagePage>? = null) {
+        if (siblings != null) {
+            observeListed(name, count, siblings)
+        } else {
+            observeNumbered(name, count)
+        }
+    }
+
+    private fun observeListed(name: String, count: BigInteger, siblings: List<ImagePage>) {
+        if (anchor != null || previous != null) {
+            cancelWindow()
+            previous = null
+            run = 0
+        }
+        if (listing !== siblings && listing != siblings) {
+            cancelWindow()
+            listing = siblings
+            indexByName = buildMap(siblings.size) {
+                siblings.forEachIndexed { index, page -> putIfAbsent(page.name, index) }
+            }
+            lastListedIndex = null
+        }
+        val idx = indexByName[name]
+        if (idx == null) {
+            clear()
+            return
+        }
+        val prev = lastListedIndex
+        lastListedIndex = idx
+
+        if (prev == idx) {
+            if (count.signum() <= 0) {
+                cancelWindow()
+                return
+            }
+            if (listedDir != 0) {
+                val remaining = if (listedDir > 0) siblings.lastIndex - idx else idx
+                val steps = count.min(BigInteger.valueOf(remaining.toLong())).toInt()
+                if (steps <= 0) {
+                    cancelWindow()
+                } else {
+                    listedEnd = idx + steps * listedDir
+                }
+            }
+            return
+        }
+
+        val diff = if (prev != null) idx - prev else 0
+        if ((diff != 1 && diff != -1) || count.signum() <= 0) {
+            cancelWindow()
+            return
+        }
+
+        val dir = diff
+        val remaining = if (dir > 0) siblings.lastIndex - idx else idx
+        val steps = count.min(BigInteger.valueOf(remaining.toLong())).toInt()
+        if (steps <= 0) {
+            cancelWindow()
+            return
+        }
+
+        val first = idx + dir
+        val continuing = listedDir == dir &&
+            (idx - listedAnchor) * dir > 0 &&
+            (listedEnd - idx) * dir >= 0
+        if (!continuing) {
+            cancelWindow()
+            listedNext = first
+        } else {
+            listedNext = if (dir > 0) maxOf(listedNext, first) else minOf(listedNext, first)
+        }
+        listedAnchor = idx
+        listedDir = dir
+        listedEnd = idx + steps * dir
+    }
+
+    private fun observeNumbered(name: String, count: BigInteger) {
+        if (listing != null || listedDir != 0 || lastListedIndex != null) {
+            cancelWindow()
+            listing = null
+            indexByName = emptyMap()
+            lastListedIndex = null
+        }
+        val page = parse(name)
         if (page == null) {
             clear()
             return
@@ -112,23 +233,37 @@ internal class ImageWarmWindow {
             next = next.max(first)
         }
         anchor = page
-        listing = siblings
         last = page.number + count
     }
 
     fun candidate(version: Long): Candidate? {
+        if (version != generation) return null
+        if (listedDir != 0) {
+            val pages = listing ?: return null
+            if (!listedInBounds(listedNext)) return null
+            val page = pages[listedNext]
+            return Candidate(page.name, BigInteger.valueOf(listedNext.toLong()), version, page)
+        }
         val page = anchor ?: return null
-        if (version != generation || next > last) return null
-        val name = page.nameAt(next)
-        val listedPage = listing?.let { it[name] ?: return null }
-        return Candidate(name, next, version, listedPage)
+        if (next > last) return null
+        return Candidate(page.nameAt(next), next, version, null)
     }
 
-    fun needed(page: Candidate) = anchor != null && page.generation == generation &&
-        page.number == next && next <= last
+    fun needed(page: Candidate): Boolean {
+        if (page.generation != generation) return false
+        if (listedDir != 0) {
+            return listedInBounds(listedNext) && page.number == BigInteger.valueOf(listedNext.toLong())
+        }
+        return anchor != null && page.number == next && next <= last
+    }
 
     fun complete(page: Candidate) {
-        if (needed(page)) next += BigInteger.ONE
+        if (!needed(page)) return
+        if (listedDir != 0) {
+            listedNext += listedDir
+        } else {
+            next += BigInteger.ONE
+        }
     }
 }
 
@@ -149,9 +284,9 @@ internal fun hasSiblingReadGrant(publicDoc: String, hasRead: (Uri) -> Boolean): 
 }
 
 internal object ImagePrefetch {
-    private const val MAX_BYTES = 5L * 1024 * 1024
+    internal const val MAX_BYTES = 15L * 1024 * 1024
     private data class Directory(val uid: Int, val parent: String)
-    private val listings = LinkedHashMap<Directory, Map<String, ImagePage>>(4, 0.75f, true)
+    private val listings = LinkedHashMap<Directory, List<ImagePage>>(4, 0.75f, true)
     private val worker = ThreadPoolExecutor(1, 1, 30, TimeUnit.SECONDS, ArrayBlockingQueue(1),
         { task -> Thread({ Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND); task.run() }, "ImagePrefetch") },
         ThreadPoolExecutor.DiscardOldestPolicy()).apply { allowCoreThreadTimeOut(true) }
@@ -167,12 +302,17 @@ internal object ImagePrefetch {
 
     @Synchronized fun listed(uid: Int, parent: String, pages: List<ImagePage>) {
         val key = Directory(uid, parent)
-        val entries = pages.filter { it.size != null && it.size in 1..MAX_BYTES }.associateBy { it.name }
+        val entries = pages.filter {
+            it.size != null && it.size in 1..MAX_BYTES && imageExtensionRegex.containsMatchIn(it.name)
+        }
         if (listings[key] == entries) return
         listings[key] = entries
         if (directory == key) clearSequence()
         while (listings.size > 4) listings.remove(listings.entries.first().key)
     }
+
+    @Synchronized internal fun listedPages(uid: Int, parent: String): List<ImagePage>? =
+        listings[Directory(uid, parent)]
 
     @Synchronized fun reset() {
         listings.clear()

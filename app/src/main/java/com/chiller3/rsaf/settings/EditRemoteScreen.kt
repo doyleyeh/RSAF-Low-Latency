@@ -363,7 +363,7 @@ private fun EditRemoteContent(
                 )
             }
 
-            if (state.config.type == "drive") {
+            if (state.config.isDirectDrive) {
                 item(key = "performance_enabled") {
                     SwitchPreference(
                         checked = state.config.performanceDisabled != true,
@@ -393,6 +393,34 @@ private fun EditRemoteContent(
                             modifier = Modifier.animateItem(),
                         )
                     }
+                }
+            } else if (state.config.isCryptOnDrive) {
+                item(key = "performance_crypt_async_unsupported") {
+                    Preference(
+                        onClick = {},
+                        enabled = false,
+                        shapes = BetterSegmentedShapes.middle(),
+                        title = { Text(stringResource(R.string.performance_crypt_async_unsupported_title)) },
+                        summary = { Text(stringResource(R.string.performance_crypt_async_unsupported_summary)) },
+                        modifier = Modifier.animateItem(),
+                    )
+                }
+                item(key = "prefetch_with_stock_writes") {
+                    val checked = state.config.prefetchWithStockWrites == true
+                    SwitchPreference(
+                        checked = checked,
+                        onCheckedChange = onPrefetchWithStockWritesChange,
+                        enabled = allowExternalAccess && (state.config.allowsFullReadCache || checked),
+                        shapes = BetterSegmentedShapes.middle(),
+                        title = { Text(stringResource(R.string.performance_crypt_read_cache_prefetch)) },
+                        summary = {
+                            val summary = if (state.config.allowsFullReadCache)
+                                R.string.performance_crypt_read_cache_prefetch_summary
+                            else R.string.performance_prefetch_requires_full_cache
+                            Text(stringResource(summary))
+                        },
+                        modifier = Modifier.animateItem(),
+                    )
                 }
             }
 

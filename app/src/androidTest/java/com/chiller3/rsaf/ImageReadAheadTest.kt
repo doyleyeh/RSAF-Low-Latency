@@ -4,6 +4,7 @@ package com.chiller3.rsaf
 import android.provider.DocumentsContract
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.chiller3.rsaf.rclone.ImagePage
+import com.chiller3.rsaf.rclone.ImagePrefetch
 import com.chiller3.rsaf.rclone.ImageWarmWindow
 import com.chiller3.rsaf.rclone.PageReadOrder
 import com.chiller3.rsaf.rclone.hasSiblingReadGrant
@@ -94,30 +95,197 @@ class ImageReadAheadTest {
         assertEquals((5..40).map { "book-$it.png" }, window.takeNames(36))
     }
 
-    @Test fun listedGalleryStopsAtFirstGapEvenForAnArbitrarilyLargeWindow() {
+    @Test fun listedGalleryCrossesGapsAndStopsAtListingEndForAnArbitrarilyLargeWindow() {
         val names = listOf("001.jpg", "002.jpg", "003.jpg", "004.jpg", "006.jpg", "cover.jpg")
-        val pages = names.associateWith { ImagePage(it, "drive:album/$it", 100) }
+        val pages = names.map { ImagePage(it, "drive:album/$it", 100) }
         val window = ImageWarmWindow()
         fun next(name: String): List<String> {
             window.observe(name, BigInteger.TEN.pow(50), pages)
             return window.takeNames(8)
         }
         assertTrue(next("001.jpg").isEmpty())
-        assertTrue(next("002.jpg").isEmpty())
-        assertEquals(listOf("004.jpg"), next("003.jpg"))
+        assertEquals(listOf("003.jpg", "004.jpg", "006.jpg", "cover.jpg"), next("002.jpg"))
         assertTrue(next("cover.jpg").isEmpty())
         assertTrue(next("003.jpg").isEmpty())
     }
 
+    @Test fun listedGalleryPrefetchesAfterTwoAdjacentReadsForwardAndBackwardAcrossGaps() {
+        val names = listOf(
+            "001.jpg",
+            "002.jpg",
+            "004.jpg",
+            "006.jpg",
+            "IMG_20261201_140211.heic",
+            "IMG_20261201_140530.jpg",
+        )
+        val pages = names.map { ImagePage(it, "drive:camera/$it", 2_000_000) }
+        val window = ImageWarmWindow()
+
+        window.observe("001.jpg", 3.toBigInteger(), pages)
+        assertTrue(window.takeNames(4).isEmpty())
+
+        window.observe("002.jpg", 3.toBigInteger(), pages)
+        assertEquals(
+            listOf("004.jpg", "006.jpg", "IMG_20261201_140211.heic"),
+            window.takeNames(4),
+        )
+
+        window.observe("IMG_20261201_140530.jpg", 2.toBigInteger(), pages)
+        assertTrue(window.takeNames(4).isEmpty())
+
+        window.observe("IMG_20261201_140211.heic", 2.toBigInteger(), pages)
+        assertEquals(listOf("006.jpg", "004.jpg"), window.takeNames(4))
+    }
+
+    @Test fun listedNonImageEntriesAreIgnoredAndNonAdjacentReadsDoNotPrefetch() {
+        val uid = 10421
+        val parentSkip = "drive:mixed-skip"
+        val skipEntries = listOf(
+            "a.jpg",
+            "b.jpg",
+            "c.jpg",
+            "clip.mp4",
+            "notes.txt",
+            "archive.cbz",
+        ).map { ImagePage(it, "$parentSkip/$it", 1024) }
+
+        val parentInterleaved = "drive:mixed-interleaved"
+        val interleavedEntries = listOf(
+            "a.heif",
+            "notes.txt",
+            "b.webp",
+            "clip.mp4",
+            "c.HEIC",
+        ).map { ImagePage(it, "$parentInterleaved/$it", 1024) }
+
+        try {
+            ImagePrefetch.reset()
+            ImagePrefetch.listed(uid, parentSkip, skipEntries)
+            val filteredSkip = ImagePrefetch.listedPages(uid, parentSkip)
+            assertEquals(listOf("a.jpg", "b.jpg", "c.jpg"), filteredSkip?.map { it.name })
+
+            val skipWindow = ImageWarmWindow()
+            skipWindow.observe("a.jpg", 3.toBigInteger(), filteredSkip)
+            assertTrue(skipWindow.takeNames(3).isEmpty())
+            skipWindow.observe("c.jpg", 3.toBigInteger(), filteredSkip)
+            assertTrue(skipWindow.takeNames(3).isEmpty())
+
+            ImagePrefetch.listed(uid, parentInterleaved, interleavedEntries)
+            val filteredInterleaved = ImagePrefetch.listedPages(uid, parentInterleaved)
+            assertEquals(
+                listOf("a.heif", "b.webp", "c.HEIC"),
+                filteredInterleaved?.map { it.name },
+            )
+
+            val interleavedWindow = ImageWarmWindow()
+            interleavedWindow.observe("a.heif", 3.toBigInteger(), filteredInterleaved)
+            assertTrue(interleavedWindow.takeNames(3).isEmpty())
+            interleavedWindow.observe("b.webp", 3.toBigInteger(), filteredInterleaved)
+            assertEquals(listOf("c.HEIC"), interleavedWindow.takeNames(3))
+        } finally {
+            ImagePrefetch.reset()
+        }
+    }
+
+    @Test fun unlistedDirectNumberedReadsStillRequireThreeSequentialPages() {
+        val window = ImageWarmWindow()
+        fun next(name: String): List<String> {
+            window.observe(name, 2.toBigInteger())
+            return window.takeNames(4)
+        }
+        assertTrue(next("IMG_001.heic").isEmpty())
+        assertTrue(next("IMG_002.heic").isEmpty())
+        assertEquals(listOf("IMG_004.heic", "IMG_005.heic"), next("IMG_003.heic"))
+
+        assertTrue(next("photo-01.HEIF").isEmpty())
+        assertTrue(next("photo-02.HEIF").isEmpty())
+        assertEquals(listOf("photo-04.HEIF", "photo-05.HEIF"), next("photo-03.HEIF"))
+    }
+
+    @Test fun fifteenMiBPhotoIsEligibleAndSixteenMiBIsExcluded() {
+        assertEquals(15L * 1024 * 1024, ImagePrefetch.MAX_BYTES)
+        val uid = 10422
+        val parent = "drive:photos"
+        val entries = listOf(
+            ImagePage("empty.jpg", "$parent/empty.jpg", 0L),
+            ImagePage("photo_15mib.heic", "$parent/photo_15mib.heic", 15L * 1024 * 1024),
+            ImagePage("photo_15mib_plus_1.jpg", "$parent/photo_15mib_plus_1.jpg", 15L * 1024 * 1024 + 1),
+            ImagePage("photo_16mib.jpg", "$parent/photo_16mib.jpg", 16L * 1024 * 1024),
+            ImagePage("unknown_size.png", "$parent/unknown_size.png", null),
+        )
+        try {
+            ImagePrefetch.reset()
+            ImagePrefetch.listed(uid, parent, entries)
+            assertEquals(
+                listOf("photo_15mib.heic"),
+                ImagePrefetch.listedPages(uid, parent)?.map { it.name },
+            )
+        } finally {
+            ImagePrefetch.reset()
+        }
+    }
+
+    @Test fun listedGalleryAdvancingOnePageRetainsOverlappingWorkForwardAndBackward() {
+        val names = listOf("a.jpg", "b.jpg", "c.heic", "d.heif", "e.webp", "f.png")
+        val pages = names.map { ImagePage(it, "drive:roll/$it", 1024) }
+        val window = ImageWarmWindow()
+
+        // Forward: read a.jpg then b.jpg -> window [c.heic, d.heif, e.webp]
+        window.observe("a.jpg", 3.toBigInteger(), pages)
+        window.observe("b.jpg", 3.toBigInteger(), pages)
+        val forwardGen = window.generation
+        assertEquals(listOf("c.heic", "d.heif"), window.takeNames(2))
+        val forwardInFlight = window.candidate(forwardGen)!!
+        assertEquals("e.webp", forwardInFlight.name)
+
+        // Advance forward to c.heic: retains generation and in-flight e.webp, extends to f.png
+        window.foreground("c.heic")
+        window.observe("c.heic", 3.toBigInteger(), pages)
+        assertEquals(forwardGen, window.generation)
+        assertTrue(window.needed(forwardInFlight))
+        window.complete(forwardInFlight)
+        assertEquals(listOf("f.png"), window.takeNames(2))
+
+        // Jump to f.png then step backward to e.webp -> window [d.heif, c.heic, b.jpg]
+        window.foreground("f.png")
+        assertEquals(null, window.candidate(forwardGen))
+        window.observe("f.png", 3.toBigInteger(), pages)
+        window.observe("e.webp", 3.toBigInteger(), pages)
+        val backwardGen = window.generation
+        assertEquals(listOf("d.heif"), window.takeNames(1))
+        val backwardInFlight = window.candidate(backwardGen)!!
+        assertEquals("c.heic", backwardInFlight.name)
+
+        // Advance backward to d.heif: retains generation and in-flight c.heic, extends to a.jpg
+        window.foreground("d.heif")
+        window.observe("d.heif", 3.toBigInteger(), pages)
+        assertEquals(backwardGen, window.generation)
+        assertTrue(window.needed(backwardInFlight))
+        window.complete(backwardInFlight)
+        assertEquals(listOf("b.jpg", "a.jpg"), window.takeNames(3))
+
+        // Foreground promotion cancels currently in-flight item immediately
+        window.observe("a.jpg", 2.toBigInteger(), pages)
+        window.observe("b.jpg", 2.toBigInteger(), pages)
+        val current = window.candidate(window.generation)!!
+        assertEquals("c.heic", current.name)
+        window.foreground("c.heic")
+        assertFalse(window.needed(current))
+    }
+
     @Test fun randomOrUnlistedReadsNeverWarmOtherPages() {
         val names = (1..6).map { "$it.png" }
-        val pages = names.associateWith { ImagePage(it, "drive:gallery/$it", 200) }
+        val pages = names.map { ImagePage(it, "drive:gallery/$it", 200) }
         val window = ImageWarmWindow()
         for (name in listOf("4.png", "1.png", "5.png", "2.png")) {
             window.observe(name, 5.toBigInteger(), pages)
             assertEquals(null, window.candidate(window.generation))
         }
-        for (name in listOf("0.png", "1.png", "2.png")) window.observe(name, 5.toBigInteger(), pages)
+        window.observe("0.png", 5.toBigInteger(), pages)
+        assertEquals(null, window.candidate(window.generation))
+        window.observe("1.png", 5.toBigInteger(), pages)
+        assertEquals(null, window.candidate(window.generation))
+        window.observe("2.png", 5.toBigInteger(), pages)
         window.observe("3.png", BigInteger.ZERO, pages)
         assertEquals(null, window.candidate(window.generation))
     }

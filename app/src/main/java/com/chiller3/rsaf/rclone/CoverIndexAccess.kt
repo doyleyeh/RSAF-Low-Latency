@@ -3,7 +3,6 @@ package com.chiller3.rsaf.rclone
 
 import android.content.Context
 import android.util.Log
-import java.io.Closeable
 import java.io.IOException
 
 /** A failed index invalidation must neither fail a Drive mutation nor leave old covers readable. */
@@ -35,18 +34,24 @@ internal object CoverIndexAccess {
         null
     }
 
-    @Synchronized fun beginWrite(context: Context, publicId: String): Closeable {
+    @Synchronized fun beginWrite(context: Context, publicId: String): CoverWrite {
         val lease = withSelected(context) { it.beginWrite(publicId) }
         if (lease == null) writesWithoutIndex++
         var closed = false
-        return Closeable {
+        return CoverWrite { result ->
             synchronized(this) {
-                if (closed) return@synchronized
+                if (closed) return@synchronized null
                 closed = true
                 if (lease == null) {
                     writesWithoutIndex--
+                    null
                 } else {
-                    try { lease.close() } catch (e: Exception) { quarantine(context, e) }
+                    try {
+                        lease.finish(if (needsRebuild(context)) CoverWriteResult.FAILED else result)
+                    } catch (e: Exception) {
+                        quarantine(context, e)
+                        null
+                    }
                 }
             }
         }

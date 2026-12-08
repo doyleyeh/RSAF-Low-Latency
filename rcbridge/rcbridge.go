@@ -1564,6 +1564,7 @@ type RbFile struct {
 	releasePin      func()
 	closed          goSync.Once
 	file            vfs.Handle
+	writable        bool
 	nonCachingWrite bool
 	flushed         bool
 }
@@ -1584,6 +1585,7 @@ func RbDocOpen(doc string, flags int, mode int, errOut *RbError) *RbFile {
 		return nil
 	}
 
+	writable := flags&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC|os.O_APPEND) != 0
 	nonCachingWrite := false
 
 	if v.Opt.CacheMode < vfscommon.CacheModeWrites {
@@ -1636,10 +1638,14 @@ func RbDocOpen(doc string, flags int, mode int, errOut *RbError) *RbFile {
 		}
 	}
 	recordOpen(doc, 1)
+	if writable {
+		recordWriteOpen(doc, 1)
+	}
 	return &RbFile{
 		doc:             doc,
 		releasePin:      releasePin,
 		file:            handle,
+		writable:        writable,
 		nonCachingWrite: nonCachingWrite,
 		flushed:         false,
 	}
@@ -1652,6 +1658,9 @@ func (rbfile *RbFile) Close(errOut *RbError) bool {
 	defer rbfile.closed.Do(func() {
 		if rbfile.releasePin != nil {
 			rbfile.releasePin()
+		}
+		if rbfile.writable {
+			recordWriteOpen(rbfile.doc, -1)
 		}
 		recordOpen(rbfile.doc, -1)
 	})

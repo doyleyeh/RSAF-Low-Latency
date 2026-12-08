@@ -126,6 +126,7 @@ object PerformanceController {
             if (transition != null) persist(previous)
             throw error.toException("rbPerformanceAction")
         }
+        if (name == "clearSafe") ThumbnailCache.existing(context)?.clear()
         if (transition != null) ChapterPrefetch.wake(context)
         if (name == "resume" || name == "retry") UploadRecoveryJob.enqueue(context)
     }
